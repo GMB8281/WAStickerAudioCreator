@@ -74,8 +74,6 @@ Using the app requires:
 4. WhatsApp must have been launched at least once so that its `stickers.db` database exists.
 5. A WhatsApp version with the database schema expected by the app. Sound-sticker support was researched on **2.26.x** builds in November 2026.
 
-The project configures builds for the `arm64-v8a` and `x86_64` architectures.
-
 **Unrooted devices are not supported.** WhatsApp Business and modified or cloned clients are not covered by the current implementation.
 
 ## How to use
