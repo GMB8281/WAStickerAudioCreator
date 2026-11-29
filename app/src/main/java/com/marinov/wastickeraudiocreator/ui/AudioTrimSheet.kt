@@ -1,9 +1,11 @@
 package com.marinov.wastickeraudiocreator.ui
 
 import android.media.MediaPlayer
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -19,8 +21,10 @@ import kotlin.math.min
 
 /**
  * Timeline over the FULL audio duration with a max 10 s window.
- * Reopening restores the CURRENT selection, so the user can freely change
- * their mind — the window is always absolute into the original file.
+ * Reopening restores the CURRENT selection (always absolute into the original).
+ *
+ * PRECISION: preview uses SEEK_CLOSEST so what you hear starts exactly where
+ * the native Opus trim will cut (the trim itself is sample-accurate).
  */
 class AudioTrimSheet : BottomSheetDialogFragment() {
 
@@ -33,11 +37,40 @@ class AudioTrimSheet : BottomSheetDialogFragment() {
     private var initialEndMs = 0L
     private var opusPath: String? = null
 
-    private var mediaPlayer: MediaPlayer? = null
+    private var player: MediaPlayer? = null
+    private var prepared = false
+    private var seeking = false
+    private var seekStartedAt = 0L
+    private var playing = false
+
+    private var windowStartMs = 0L
+    private var windowEndMs = 0L
+
     private val handler = Handler(Looper.getMainLooper())
-    private var isPlaying = false
+    private var btnPlay: MaterialButton? = null
     private var adjusting = false
     private var lastA = 0f
+
+    private val seekRunnable = Runnable {
+        val mp = player ?: return@Runnable
+        if (!prepared || seeking) return@Runnable
+        val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(windowStartMs)
+        if (pos < windowStartMs || pos >= windowEndMs) seekToStart()
+    }
+
+    private val tick = object : Runnable {
+        override fun run() {
+            val mp = player
+            if (mp != null && prepared) {
+                if (seeking && SystemClock.elapsedRealtime() - seekStartedAt > 1500) {
+                    seeking = false
+                }
+                val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(0L)
+                if (playing && !seeking && pos >= windowEndMs) seekToStart()
+            }
+            handler.postDelayed(this, 30)
+        }
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -51,12 +84,12 @@ class AudioTrimSheet : BottomSheetDialogFragment() {
         initialEndMs = arguments?.getLong(ARG_END_MS, 0L) ?: 0L
         opusPath = arguments?.getString(ARG_OPUS_PATH)
 
+        btnPlay = view.findViewById(R.id.btn_play)
         view.findViewById<TextView>(R.id.tv_original_duration).text =
             getString(R.string.original_duration, formatSeconds(durationMs / 1000f))
 
         val slider = view.findViewById<RangeSlider>(R.id.slider_trim)
         val tvInterval = view.findViewById<TextView>(R.id.tv_selected_interval)
-        val btnPlay = view.findViewById<MaterialButton>(R.id.btn_play)
 
         val from = 0.0f
         val step = 0.1f
@@ -66,7 +99,6 @@ class AudioTrimSheet : BottomSheetDialogFragment() {
         slider.stepSize = step
         slider.valueTo = snappedMax
 
-        // Restore the current window (or default to the first 10 s).
         val wantedEnd = if (initialEndMs > 0) initialEndMs / 1000f
         else min(rawMax, MAX_WINDOW_SECONDS)
         var a = floorToStep(initialStartMs / 1000f, from, step).coerceIn(from, snappedMax)
@@ -82,6 +114,8 @@ class AudioTrimSheet : BottomSheetDialogFragment() {
         }
         slider.setValues(a, b)
         lastA = a
+        windowStartMs = Math.round(a * 1000f).toLong()
+        windowEndMs = Math.round(b * 1000f).toLong()
         updateIntervalLabel(slider, tvInterval)
 
         slider.addOnChangeListener { s, _, fromUser ->
@@ -100,32 +134,126 @@ class AudioTrimSheet : BottomSheetDialogFragment() {
                 adjusting = false
             }
             lastA = va
+            windowStartMs = Math.round(va * 1000f).toLong()
+            windowEndMs = Math.round(vb * 1000f).toLong()
             updateIntervalLabel(s, tvInterval)
-            if (isPlaying) {
-                restartPlayback(va, vb)
-            }
+            handler.removeCallbacks(seekRunnable)
+            handler.postDelayed(seekRunnable, 120)
         }
 
-        btnPlay.setOnClickListener {
-            if (isPlaying) {
-                pausePlayback()
+        btnPlay?.setOnClickListener {
+            if (playing) {
+                playing = false
+                runCatching { player?.pause() }
             } else {
-                val values = slider.values
-                if (values.size >= 2) startPlayback(values[0], values[1])
+                playing = true
+                ensurePlayer()
+                val mp = player
+                if (mp != null && prepared) {
+                    val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(0L)
+                    if (pos < windowStartMs || pos >= windowEndMs) seekToStart()
+                    else runCatching { mp.start() }
+                }
             }
-            updatePlayButton(btnPlay)
+            updatePlayButton()
         }
+        updatePlayButton()
 
         view.findViewById<MaterialButton>(R.id.btn_apply).setOnClickListener {
             val values = slider.values
             if (values.size >= 2) {
-                val startMs = (values[0] * 1000).toLong()
-                val endMs = (values[1] * 1000).toLong()
+                val startMs = Math.round(values[0] * 1000f).toLong()
+                val endMs = Math.round(values[1] * 1000f).toLong()
                 (requireActivity() as? Listener)?.onAudioTrimSelected(startMs, endMs)
             }
             dismissAllowingStateLoss()
         }
+
+        handler.postDelayed(tick, 30)
     }
+
+    // ------------------------------------------------------------------
+    // Playback (created once, then only seeked)
+    // ------------------------------------------------------------------
+
+    private fun ensurePlayer() {
+        if (player != null) return
+        val path = opusPath ?: return
+        try {
+            player = MediaPlayer().apply {
+                setDataSource(path)
+                setOnPreparedListener {
+                    prepared = true
+                    seekToStart()
+                    updatePlayButton()
+                }
+                setOnSeekCompleteListener {
+                    seeking = false
+                    if (playing) runCatching { player?.start() }
+                }
+                setOnErrorListener { _, _, _ -> true }
+                prepareAsync()
+            }
+        } catch (_: Exception) {
+            // ignore
+        }
+    }
+
+    private fun seekPrecise(mp: MediaPlayer, ms: Long) {
+        if (Build.VERSION.SDK_INT >= 26) {
+            mp.seekTo(ms, MediaPlayer.SEEK_CLOSEST)
+        } else {
+            mp.seekTo(ms.toInt())
+        }
+    }
+
+    private fun seekToStart() {
+        val mp = player ?: return
+        if (!prepared) return
+        seeking = true
+        seekStartedAt = SystemClock.elapsedRealtime()
+        runCatching { seekPrecise(mp, windowStartMs) }
+    }
+
+    private fun updatePlayButton() {
+        val btn = btnPlay ?: return
+        if (playing) {
+            btn.setIconResource(R.drawable.ic_pause)
+            btn.contentDescription = "Pause"
+        } else {
+            btn.setIconResource(R.drawable.ic_play)
+            btn.contentDescription = "Preview"
+        }
+    }
+
+    private fun releasePlayer() {
+        player?.let {
+            runCatching { it.stop() }
+            runCatching { it.release() }
+        }
+        player = null
+        prepared = false
+        seeking = false
+    }
+
+    override fun onPause() {
+        super.onPause()
+        runCatching { player?.pause() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (playing && prepared && !seeking) runCatching { player?.start() }
+    }
+
+    override fun onDestroyView() {
+        super.onDestroyView()
+        handler.removeCallbacksAndMessages(null)
+        releasePlayer()
+        btnPlay = null
+    }
+
+    // ------------------------------------------------------------------
 
     private fun updateIntervalLabel(slider: RangeSlider, tv: TextView) {
         val values = slider.values
@@ -136,73 +264,6 @@ class AudioTrimSheet : BottomSheetDialogFragment() {
                 formatSeconds(values[1])
             )
         }
-    }
-
-    private fun updatePlayButton(btn: MaterialButton) {
-        if (isPlaying) {
-            btn.setIconResource(R.drawable.ic_pause)
-            btn.contentDescription = "Pause"
-        } else {
-            btn.setIconResource(R.drawable.ic_play)
-            btn.contentDescription = "Preview"
-        }
-    }
-
-    private fun startPlayback(startSec: Float, endSec: Float) {
-        val path = opusPath ?: return
-        releasePlayer()
-        try {
-            mediaPlayer = MediaPlayer().apply {
-                setDataSource(path)
-                prepare()
-                seekTo((startSec * 1000).toInt())
-                start()
-            }
-            isPlaying = true
-            scheduleCheckEnd(endSec)
-        } catch (_: Exception) {
-            // ignore
-        }
-    }
-
-    private fun pausePlayback() {
-        mediaPlayer?.pause()
-        isPlaying = false
-        handler.removeCallbacksAndMessages(null)
-    }
-
-    private fun restartPlayback(startSec: Float, endSec: Float) {
-        pausePlayback()
-        startPlayback(startSec, endSec)
-        updatePlayButton(view?.findViewById(R.id.btn_play) ?: return)
-    }
-
-    private fun scheduleCheckEnd(endSec: Float) {
-        handler.postDelayed({
-            val mp = mediaPlayer ?: return@postDelayed
-            if (mp.isPlaying && mp.currentPosition >= (endSec * 1000).toInt()) {
-                // Loop inside the selected window instead of stopping.
-                mp.seekTo(((endSec - MAX_WINDOW_SECONDS).coerceAtLeast(0f) * 0).toInt())
-                val values = view?.findViewById<RangeSlider>(R.id.slider_trim)?.values
-                if (values != null && values.size >= 2) {
-                    mp.seekTo((values[0] * 1000).toInt())
-                }
-                scheduleCheckEnd(endSec)
-            } else if (isPlaying) {
-                scheduleCheckEnd(endSec)
-            }
-        }, 50)
-    }
-
-    private fun releasePlayer() {
-        mediaPlayer?.release()
-        mediaPlayer = null
-        handler.removeCallbacksAndMessages(null)
-    }
-
-    override fun onDestroyView() {
-        super.onDestroyView()
-        releasePlayer()
     }
 
     private fun formatSeconds(sec: Float): String =
