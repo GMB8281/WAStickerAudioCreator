@@ -114,7 +114,7 @@ private class PackListAdapter(
                     .apply { marginEnd = holder.itemView.dp(8) }
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 val thumb = MediaUtils.decodeThumb(PackRepository.mediaFile(st.webpFile), 96)
-                if (thumb != null) setImageBitmap(thumb) else setImageResource(R.drawable.ic_sticker_packs)
+                if (thumb != null) setImageBitmap(thumb) else setImageResource(R.drawable.ic_sticker)
             }
             holder.previews.addView(iv)
         }

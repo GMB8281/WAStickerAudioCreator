@@ -44,7 +44,7 @@ class StickerOptionsSheet : BottomSheetDialogFragment() {
 
         val thumb = MediaUtils.decodeThumb(PackRepository.mediaFile(sticker.webpFile), 192)
         if (thumb != null) preview.setImageBitmap(thumb)
-        else preview.setImageResource(R.drawable.ic_sticker_packs)
+        else preview.setImageResource(R.drawable.ic_sticker)
 
         subtitle.setText(
             when {

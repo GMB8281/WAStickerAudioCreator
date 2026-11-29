@@ -44,7 +44,7 @@ class StickerGridAdapter(
                 val st = items[position]
                 val thumb = MediaUtils.decodeThumb(PackRepository.mediaFile(st.webpFile), 144)
                 if (thumb != null) holder.image.setImageBitmap(thumb)
-                else holder.image.setImageResource(R.drawable.ic_sticker_packs)
+                else holder.image.setImageResource(R.drawable.ic_sticker)
                 holder.audioBadge.visibility = if (st.hasAudio) View.VISIBLE else View.GONE
                 holder.itemView.setOnClickListener { onStickerClick(st) }
             }
