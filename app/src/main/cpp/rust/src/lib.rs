@@ -3,6 +3,7 @@ mod media;
 mod ops;
 mod opus;
 mod shell;
+mod trim;
 mod webp;
 
 use serde_json::json;
@@ -75,4 +76,10 @@ pub extern "C" fn wa_encode_anim(req: *const c_char) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn wa_encode_opus(req: *const c_char) -> *mut c_char {
     out(media::encode_opus(&to_str(req)))
+}
+
+/// Ogg Opus interval trim (no re-encode), always from the original file.
+#[no_mangle]
+pub extern "C" fn wa_trim_opus(req: *const c_char) -> *mut c_char {
+    out(trim::trim(&to_str(req)))
 }

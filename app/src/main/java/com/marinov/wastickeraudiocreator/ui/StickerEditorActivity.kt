@@ -19,10 +19,13 @@ import com.marinov.wastickeraudiocreator.R
 import com.marinov.wastickeraudiocreator.stickers.AnimatedWebp
 import com.marinov.wastickeraudiocreator.stickers.MediaConverter
 import com.marinov.wastickeraudiocreator.stickers.MediaUtils
+import com.marinov.wastickeraudiocreator.stickers.OpusTrimmer
 import com.marinov.wastickeraudiocreator.ui.canvas.CanvasMode
 import com.marinov.wastickeraudiocreator.ui.canvas.CanvasOp
 import com.marinov.wastickeraudiocreator.ui.canvas.StickerCanvasView
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 class StickerEditorActivity : AppCompatActivity(),
@@ -43,13 +46,13 @@ class StickerEditorActivity : AppCompatActivity(),
     private lateinit var sourceBytes: ByteArray
     private lateinit var info: MediaUtils.WebpInfo
 
+    /** ALWAYS the original, untrimmed audio. The window lives in audioStart/EndMs. */
     private var opusFile: File? = null
     private var audioEnabled = false
-    private var audioDurationMs: Long? = null
     private var audioStartMs: Long? = null
     private var audioEndMs: Long? = null
 
-    // Video source (unified video+audio trimming).
+    // Video source (unified video+audio trimming, always from the original file).
     private var videoFile: File? = null
     private var videoDurationMs = 0L
     private var videoHasAudio = false
@@ -99,7 +102,6 @@ class StickerEditorActivity : AppCompatActivity(),
                         opusFile = file
                         audioEnabled = true
                         audioFromVideo = false
-                        audioDurationMs = null
                         audioStartMs = null
                         audioEndMs = null
                         updateAudioIcon()
@@ -194,13 +196,9 @@ class StickerEditorActivity : AppCompatActivity(),
             canvas.setStaticSource(bmp)
         }
 
-        canvas.onEditTextListener = { op ->
-            openTextEntry(op)
-        }
+        canvas.onEditTextListener = { op -> openTextEntry(op) }
         canvas.onBackgroundTapped = {
-            if (textEntryVisible) {
-                commitTextEntry()
-            }
+            if (textEntryVisible) commitTextEntry()
         }
 
         etTextEntry.setOnEditorActionListener { _, actionId, _ ->
@@ -226,8 +224,7 @@ class StickerEditorActivity : AppCompatActivity(),
             if (textEntryVisible) {
                 commitTextEntry()
             } else {
-                val selected = canvas.getSelectedText()
-                openTextEntry(selected)
+                openTextEntry(canvas.getSelectedText())
             }
         }
         btnUndo.setOnClickListener {
@@ -239,9 +236,7 @@ class StickerEditorActivity : AppCompatActivity(),
             val color = palette[colorIndex]
             canvas.setColor(color)
             editingText?.color = color
-            if (textEntryVisible) {
-                etTextEntry.setTextColor(color)
-            }
+            if (textEntryVisible) etTextEntry.setTextColor(color)
             btnColor.iconTint = ColorStateList.valueOf(color)
         }
         btnAudioToggle.setOnClickListener {
@@ -254,20 +249,10 @@ class StickerEditorActivity : AppCompatActivity(),
             }
         }
         btnAudioAttach.setOnClickListener {
-            pickOpus.launch(
-                arrayOf(
-                    "audio/*",
-                    "application/ogg",
-                    "application/octet-stream"
-                )
-            )
+            pickOpus.launch(arrayOf("audio/*", "application/ogg", "application/octet-stream"))
         }
-        btnAudioTrim.setOnClickListener {
-            openAudioTrim()
-        }
-        btnVideoTrim.setOnClickListener {
-            openVideoTrim()
-        }
+        btnAudioTrim.setOnClickListener { openAudioTrim() }
+        btnVideoTrim.setOnClickListener { openVideoTrim() }
 
         selectMode(btnMove)
         updateAudioIcon()
@@ -288,27 +273,24 @@ class StickerEditorActivity : AppCompatActivity(),
             } else {
                 com.google.android.material.R.attr.colorOnSecondaryContainer
             }
-            b.backgroundTintList =
-                ColorStateList.valueOf(MaterialColors.getColor(b, bgAttr))
-            b.iconTint =
-                ColorStateList.valueOf(MaterialColors.getColor(b, fgAttr))
+            b.backgroundTintList = ColorStateList.valueOf(MaterialColors.getColor(b, bgAttr))
+            b.iconTint = ColorStateList.valueOf(MaterialColors.getColor(b, fgAttr))
         }
     }
 
     private fun updateAudioIcon() {
         btnAudioToggle.setIconResource(
-            if (audioEnabled && opusFile != null) {
-                R.drawable.ic_audio
-            } else {
-                R.drawable.ic_audio_off
-            }
+            if (audioEnabled && opusFile != null) R.drawable.ic_audio else R.drawable.ic_audio_off
         )
-        // Unified cut: when the audio comes from the video, only the video
-        // timeline is shown (it trims both together).
+        // Unified cut: audio coming from the video is trimmed by the video timeline.
         btnAudioTrim.visibility =
             if (opusFile != null && !audioFromVideo) View.VISIBLE else View.GONE
         btnVideoTrim.visibility = if (videoFile != null) View.VISIBLE else View.GONE
     }
+
+    // ------------------------------------------------------------------
+    // Audio timeline (always absolute into the ORIGINAL opus)
+    // ------------------------------------------------------------------
 
     private fun openAudioTrim() {
         val file = opusFile ?: return
@@ -318,17 +300,22 @@ class StickerEditorActivity : AppCompatActivity(),
             toast(R.string.invalid_image)
             return
         }
-        AudioTrimSheet.newInstance(durationMs, file.absolutePath)
-            .show(supportFragmentManager, AudioTrimSheet.TAG)
+        AudioTrimSheet.newInstance(
+            durationMs,
+            file.absolutePath,
+            audioStartMs ?: 0L,
+            audioEndMs ?: 0L
+        ).show(supportFragmentManager, AudioTrimSheet.TAG)
     }
 
     override fun onAudioTrimSelected(startMs: Long, endMs: Long) {
+        // Replace (never accumulate) the window.
         audioStartMs = startMs
         audioEndMs = endMs
     }
 
     // ------------------------------------------------------------------
-    // Video timeline (unified video + audio cut)
+    // Video timeline (unified video + audio cut, re-encoded from the original)
     // ------------------------------------------------------------------
 
     private fun openVideoTrim() {
@@ -337,10 +324,9 @@ class StickerEditorActivity : AppCompatActivity(),
             toast(R.string.conversion_failed)
             return
         }
-        VideoTrimSheet.newInstance(
-            videoDurationMs, windowStartMs, windowEndMs,
-            video.absolutePath, videoHasAudio
-        ).show(supportFragmentManager, VideoTrimSheet.TAG)
+        if (exporting) return
+        VideoTrimSheet.newInstance(videoDurationMs, windowStartMs, windowEndMs, video.absolutePath)
+            .show(supportFragmentManager, VideoTrimSheet.TAG)
     }
 
     override fun onVideoTrimSelected(startMs: Long, endMs: Long) {
@@ -350,6 +336,7 @@ class StickerEditorActivity : AppCompatActivity(),
     private fun applyVideoWindow(startMs: Long, endMs: Long) {
         val video = videoFile ?: return
         if (exporting) return
+        if (startMs == windowStartMs && endMs == windowEndMs) return
         exporting = true
         btnPrimary.isEnabled = false
         progressSheet = ProgressSheet.newInstance(
@@ -360,6 +347,7 @@ class StickerEditorActivity : AppCompatActivity(),
         lifecycleScope.launch {
             try {
                 val includeAudio = videoHasAudio && audioFromVideo
+                // ALWAYS from the original video, never from the previous cut.
                 val conv = MediaConverter.convertVideo(
                     this@StickerEditorActivity, video, startMs, endMs, includeAudio
                 ) {}
@@ -377,6 +365,7 @@ class StickerEditorActivity : AppCompatActivity(),
                 if (includeAudio) {
                     opusFile = conv.opus
                     audioEnabled = audioEnabled && conv.opus != null
+                    // The new opus already IS the window: no extra audio trim.
                     audioStartMs = null
                     audioEndMs = null
                 }
@@ -405,9 +394,7 @@ class StickerEditorActivity : AppCompatActivity(),
             etTextEntry.showKeyboard()
             return
         }
-        if (textEntryVisible) {
-            commitTextEntry()
-        }
+        if (textEntryVisible) commitTextEntry()
         editingText = op
         etTextEntry.setText(op?.text ?: "")
         etTextEntry.setTextColor(op?.color ?: canvas.currentColor)
@@ -438,10 +425,8 @@ class StickerEditorActivity : AppCompatActivity(),
                 editing.text = text
                 canvas.selectText(editing)
             }
-        } else {
-            if (text.isNotEmpty()) {
-                canvas.addTextCentered(text)
-            }
+        } else if (text.isNotEmpty()) {
+            canvas.addTextCentered(text)
         }
         canvas.stopEditingText()
         canvas.mode = CanvasMode.INTERACT
@@ -472,6 +457,25 @@ class StickerEditorActivity : AppCompatActivity(),
     // Export
     // ------------------------------------------------------------------
 
+    /**
+     * Single source of truth for the final audio: applies the CURRENT window
+     * to the ORIGINAL opus (native, no re-encode). Returns the same instance
+     * when nothing needs to be cut, so callers can detect a pristine audio.
+     */
+    private suspend fun resolveFinalAudio(src: File?): File? {
+        if (src == null) return null
+        return withContext(Dispatchers.IO) {
+            val bytes = runCatching { src.readBytes() }.getOrNull() ?: return@withContext null
+            val total = MediaUtils.opusDurationMs(bytes)
+            if (total <= 0) return@withContext src
+            val start = (audioStartMs ?: 0L).coerceIn(0L, total - 1)
+            val end = (audioEndMs ?: total).coerceIn(start + 1, total)
+            val tooLong = (end - start) > MediaConverter.MAX_WINDOW_MS
+            if (start == 0L && end == total && !tooLong) return@withContext src
+            OpusTrimmer.trim(this@StickerEditorActivity, src, start, end)
+        }
+    }
+
     private fun createSticker() {
         if (exporting) return
         exporting = true
@@ -484,52 +488,47 @@ class StickerEditorActivity : AppCompatActivity(),
         lifecycleScope.launch {
             try {
                 val animated = info.animated
-                var finalWebpBytes: ByteArray
-                var finalOpusFile: File? = opusFile?.takeIf { audioEnabled }
+                val enabledOpus = opusFile?.takeIf { audioEnabled }
+                // Applied to BOTH the static and the animated path.
+                val finalOpus = resolveFinalAudio(enabledOpus)
+                val audioUntouched = finalOpus == null || finalOpus === enabledOpus
+
+                val finalWebpBytes: ByteArray
                 if (animated) {
-                    // Video-sourced stickers are already 512x512, <= 10 s and
-                    // their Opus matches the window exactly: passthrough is safe.
                     val pristine = !canvas.imageEdited() &&
                             info.width == 512 &&
                             info.height == 512 &&
-                            (finalOpusFile == null ||
-                                    (audioFromVideo && audioStartMs == null && audioEndMs == null))
+                            (finalOpus == null || (audioFromVideo && audioUntouched))
                     if (pristine) {
                         finalWebpBytes = sourceBytes
                     } else {
+                        val overlay = canvas.exportOverlay()
                         val matrix = canvas.baseTransform512()
                         val result = AnimatedWebp.export(
                             context = this@StickerEditorActivity,
                             source = sourceFile,
-                            overlay = canvas.exportOverlay(),
+                            overlay = overlay,
                             matrix = matrix,
-                            opusFile = finalOpusFile,
-                            audioStartMs = audioStartMs,
-                            audioEndMs = audioEndMs
+                            opusFile = finalOpus,
+                            audioStartMs = null,   // already resolved above
+                            audioEndMs = null
                         )
                         finalWebpBytes = result.webpBytes
-                        if (result.opusBytes != null && finalOpusFile != null) {
-                            val trimmed = File(
-                                cacheDir,
-                                "final_opus_${System.currentTimeMillis()}.opus"
-                            )
-                            trimmed.writeBytes(result.opusBytes)
-                            finalOpusFile = trimmed
-                        }
                     }
                 } else {
-                    finalWebpBytes = MediaUtils.exportWebp(canvas.export())
+                    val bmp = canvas.export()
+                    finalWebpBytes = withContext(Dispatchers.IO) { MediaUtils.exportWebp(bmp) }
                 }
-                val st = MediaUtils.finalizeSticker(
-                    context = this@StickerEditorActivity,
-                    webpBytes = finalWebpBytes,
-                    animated = animated,
-                    opus = finalOpusFile
-                )
-                setResult(
-                    RESULT_OK,
-                    Intent().putExtra(EXTRA_STICKER, st.toJson().toString())
-                )
+
+                val st = withContext(Dispatchers.IO) {
+                    MediaUtils.finalizeSticker(
+                        context = this@StickerEditorActivity,
+                        webpBytes = finalWebpBytes,
+                        animated = animated,
+                        opus = finalOpus
+                    )
+                }
+                setResult(RESULT_OK, Intent().putExtra(EXTRA_STICKER, st.toJson().toString()))
                 finish()
             } catch (e: Exception) {
                 toast(e.message ?: "export failed")

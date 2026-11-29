@@ -10,6 +10,7 @@ char* wa_overlay_animated(const char* req);
 char* wa_encode_image(const char* req);
 char* wa_encode_anim(const char* req);
 char* wa_encode_opus(const char* req);
+char* wa_trim_opus(const char* req);
 void  wa_free_string(char* p);
 }
 
@@ -71,4 +72,9 @@ Java_com_marinov_wastickeraudiocreator_stickers_MediaEncoder_nativeEncodeAnim(JN
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_marinov_wastickeraudiocreator_stickers_MediaEncoder_nativeEncodeOpus(JNIEnv* env, jobject, jstring req) {
     return call1(env, req, wa_encode_opus);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_marinov_wastickeraudiocreator_stickers_MediaEncoder_nativeTrimOpus(JNIEnv* env, jobject, jstring req) {
+    return call1(env, req, wa_trim_opus);
 }

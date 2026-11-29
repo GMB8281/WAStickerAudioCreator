@@ -1,33 +1,32 @@
 package com.marinov.wastickeraudiocreator.ui
 
-import android.media.MediaMetadataRetriever
+import android.graphics.SurfaceTexture
 import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.Gravity
 import android.view.LayoutInflater
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
-import android.widget.ImageView
+import android.widget.FrameLayout
 import android.widget.TextView
-import androidx.lifecycle.lifecycleScope
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.slider.RangeSlider
 import com.marinov.wastickeraudiocreator.R
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Timeline over the FULL video duration. The selected window (max 10 s)
- * is applied to video frames AND audio together (unified cut).
+ * Timeline over the FULL video duration with real video playback of the
+ * selected window (max 10 s, looping). The window is applied to video frames
+ * AND audio together (unified cut) and can be changed as many times as the
+ * user wants — the editor always re-encodes from the ORIGINAL file.
  */
 class VideoTrimSheet : BottomSheetDialogFragment() {
 
@@ -39,15 +38,43 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
     private var initialStartMs = 0L
     private var initialEndMs = 0L
     private var videoPath: String? = null
-    private var hasAudio = false
 
-    private var mediaPlayer: MediaPlayer? = null
+    private var texture: TextureView? = null
+    private var surface: Surface? = null
+    private var player: MediaPlayer? = null
+    private var prepared = false
+    private var seeking = false
+    private var playing = true          // autoplay inside the window
+    private var videoW = 0
+    private var videoH = 0
+
+    private var windowStartMs = 0L
+    private var windowEndMs = 0L
+
     private val handler = Handler(Looper.getMainLooper())
-    private var isPlaying = false
+    private var btnPlay: MaterialButton? = null
     private var adjusting = false
     private var lastA = 0f
-    private var previewJob: Job? = null
-    private var ivPreview: ImageView? = null
+
+    /** Debounced seek while the user drags the timeline. */
+    private val seekRunnable = Runnable {
+        val mp = player ?: return@Runnable
+        if (!prepared || seeking) return@Runnable
+        val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(windowStartMs)
+        if (pos < windowStartMs || pos >= windowEndMs) seekToStart()
+    }
+
+    /** Keeps playback looping inside [windowStartMs, windowEndMs]. */
+    private val tick = object : Runnable {
+        override fun run() {
+            val mp = player
+            if (mp != null && prepared && playing && !seeking) {
+                val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(0L)
+                if (pos >= windowEndMs) seekToStart()
+            }
+            handler.postDelayed(this, 60)
+        }
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -60,15 +87,13 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
         initialStartMs = arguments?.getLong(ARG_START_MS, 0L) ?: 0L
         initialEndMs = arguments?.getLong(ARG_END_MS, 0L) ?: 0L
         videoPath = arguments?.getString(ARG_VIDEO_PATH)
-        hasAudio = arguments?.getBoolean(ARG_HAS_AUDIO, false) ?: false
 
-        ivPreview = view.findViewById(R.id.iv_video_preview)
+        btnPlay = view.findViewById(R.id.btn_play)
         view.findViewById<TextView>(R.id.tv_video_duration).text =
             getString(R.string.original_duration, formatSeconds(durationMs / 1000f))
 
         val slider = view.findViewById<RangeSlider>(R.id.slider_video_trim)
         val tvWindow = view.findViewById<TextView>(R.id.tv_video_window)
-        val btnPlay = view.findViewById<MaterialButton>(R.id.btn_play)
 
         val from = 0.0f
         val step = 0.1f
@@ -78,8 +103,10 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
         slider.stepSize = step
         slider.valueTo = snappedMax
 
+        val wantedEnd = if (initialEndMs > 0) initialEndMs / 1000f
+        else min(rawMax, MAX_WINDOW_SECONDS)
         var a = floorToStep(initialStartMs / 1000f, from, step).coerceIn(from, snappedMax)
-        var b = floorToStep(initialEndMs / 1000f, from, step).coerceIn(from, snappedMax)
+        var b = floorToStep(wantedEnd, from, step).coerceIn(from, snappedMax)
         if (b - a < step) {
             b = min(a + MAX_WINDOW_SECONDS, snappedMax)
             a = max(from, b - min(MAX_WINDOW_SECONDS, b - from))
@@ -91,8 +118,9 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
         }
         slider.setValues(a, b)
         lastA = a
+        windowStartMs = (a * 1000).toLong()
+        windowEndMs = (b * 1000).toLong()
         updateWindowLabel(slider, tvWindow)
-        schedulePreview(a)
 
         slider.addOnChangeListener { s, _, fromUser ->
             if (adjusting) return@addOnChangeListener
@@ -101,38 +129,58 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
             if (fromUser && vb - va > MAX_WINDOW_SECONDS + 0.001f) {
                 adjusting = true
                 if (va != lastA) {
-                    // Start thumb moved: push the end forward.
                     vb = (va + MAX_WINDOW_SECONDS).coerceAtMost(s.valueTo)
                     va = (vb - MAX_WINDOW_SECONDS).coerceAtLeast(s.valueFrom)
                 } else {
-                    // End thumb moved: pull the start forward.
                     va = (vb - MAX_WINDOW_SECONDS).coerceAtLeast(s.valueFrom)
                 }
                 s.values = listOf(va, vb)
                 adjusting = false
             }
             lastA = va
+            windowStartMs = (va * 1000).toLong()
+            windowEndMs = (vb * 1000).toLong()
             updateWindowLabel(s, tvWindow)
-            schedulePreview(va)
-            if (isPlaying) {
-                restartPlayback(va, vb)
+            handler.removeCallbacks(seekRunnable)
+            handler.postDelayed(seekRunnable, 150)
+        }
+
+        texture = view.findViewById<TextureView>(R.id.texture_preview).also { tv ->
+            tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                    surface = Surface(st)
+                    initPlayer()
+                }
+
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    releasePlayer()
+                    surface?.release()
+                    surface = null
+                    return true
+                }
+
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
             }
         }
 
-        if (!hasAudio) {
-            btnPlay.visibility = View.GONE
-        }
-        btnPlay.setOnClickListener {
-            if (isPlaying) {
-                pausePlayback()
+        btnPlay?.setOnClickListener {
+            if (playing) {
+                playing = false
+                runCatching { player?.pause() }
             } else {
-                val values = slider.values
-                if (values.size >= 2) {
-                    startPlayback(values[0], values[1])
+                playing = true
+                val mp = player
+                if (mp != null && prepared) {
+                    val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(0L)
+                    if (pos < windowStartMs || pos >= windowEndMs) seekToStart()
+                    else runCatching { mp.start() }
                 }
             }
-            updatePlayButton(btnPlay)
+            updatePlayButton()
         }
+        updatePlayButton()
 
         view.findViewById<MaterialButton>(R.id.btn_apply_video).setOnClickListener {
             val values = slider.values
@@ -143,7 +191,111 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
             }
             dismissAllowingStateLoss()
         }
+
+        handler.postDelayed(tick, 60)
     }
+
+    // ------------------------------------------------------------------
+    // Playback
+    // ------------------------------------------------------------------
+
+    private fun initPlayer() {
+        val path = videoPath ?: return
+        val s = surface ?: return
+        if (player != null) return
+        try {
+            player = MediaPlayer().apply {
+                setDataSource(path)
+                setSurface(s)
+                setOnPreparedListener { mp ->
+                    prepared = true
+                    videoW = mp.videoWidth
+                    videoH = mp.videoHeight
+                    applyAspect()
+                    runCatching { mp.isLooping = false }
+                    seekToStart()
+                    updatePlayButton()
+                }
+                setOnSeekCompleteListener {
+                    seeking = false
+                    if (playing) runCatching { player?.start() }
+                }
+                setOnErrorListener { _, _, _ -> true }
+                prepareAsync()
+            }
+        } catch (_: Exception) {
+            // Preview is best-effort; trimming still works without it.
+        }
+    }
+
+    private fun seekToStart() {
+        val mp = player ?: return
+        if (!prepared) return
+        seeking = true
+        runCatching { mp.seekTo(windowStartMs.toInt()) }
+    }
+
+    /** Fit the TextureView inside its container preserving the aspect ratio. */
+    private fun applyAspect() {
+        val tv = texture ?: return
+        val parent = tv.parent as? FrameLayout ?: return
+        if (videoW <= 0 || videoH <= 0) return
+        val pw = parent.width
+        val ph = parent.height
+        if (pw <= 0 || ph <= 0) {
+            tv.post { applyAspect() }
+            return
+        }
+        val s = min(pw.toFloat() / videoW, ph.toFloat() / videoH)
+        val lp = tv.layoutParams as FrameLayout.LayoutParams
+        lp.width = max(1, (videoW * s).toInt())
+        lp.height = max(1, (videoH * s).toInt())
+        lp.gravity = Gravity.CENTER
+        tv.layoutParams = lp
+    }
+
+    private fun updatePlayButton() {
+        val btn = btnPlay ?: return
+        if (playing) {
+            btn.setIconResource(R.drawable.ic_pause)
+            btn.contentDescription = "Pause"
+        } else {
+            btn.setIconResource(R.drawable.ic_play)
+            btn.contentDescription = "Preview"
+        }
+    }
+
+    private fun releasePlayer() {
+        player?.let {
+            runCatching { it.stop() }
+            runCatching { it.release() }
+        }
+        player = null
+        prepared = false
+        seeking = false
+    }
+
+    override fun onPause() {
+        super.onPause()
+        runCatching { player?.pause() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (playing && prepared && !seeking) runCatching { player?.start() }
+    }
+
+    override fun onDestroyView() {
+        super.onDestroyView()
+        handler.removeCallbacksAndMessages(null)
+        releasePlayer()
+        surface?.release()
+        surface = null
+        texture = null
+        btnPlay = null
+    }
+
+    // ------------------------------------------------------------------
 
     private fun updateWindowLabel(slider: RangeSlider, tv: TextView) {
         val values = slider.values
@@ -154,102 +306,6 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
                 formatSeconds(values[1])
             )
         }
-    }
-
-    // ------------------------------------------------------------------
-    // Frame preview (debounced)
-    // ------------------------------------------------------------------
-
-    private fun schedulePreview(startSec: Float) {
-        previewJob?.cancel()
-        val path = videoPath ?: return
-        previewJob = lifecycleScope.launch {
-            delay(200)
-            val bmp = withContext(Dispatchers.IO) {
-                val r = MediaMetadataRetriever()
-                try {
-                    r.setDataSource(path)
-                    r.getFrameAtTime(
-                        (startSec * 1000).toLong() * 1000,
-                        MediaMetadataRetriever.OPTION_CLOSEST
-                    )
-                } catch (_: Exception) {
-                    null
-                } finally {
-                    runCatching { r.release() }
-                }
-            }
-            if (bmp != null) ivPreview?.setImageBitmap(bmp)
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Audio preview of the window
-    // ------------------------------------------------------------------
-
-    private fun updatePlayButton(btn: MaterialButton) {
-        if (isPlaying) {
-            btn.setIconResource(R.drawable.ic_pause)
-            btn.contentDescription = "Pause"
-        } else {
-            btn.setIconResource(R.drawable.ic_play)
-            btn.contentDescription = "Preview"
-        }
-    }
-
-    private fun startPlayback(startSec: Float, endSec: Float) {
-        val path = videoPath ?: return
-        releasePlayer()
-        try {
-            mediaPlayer = MediaPlayer().apply {
-                setDataSource(path)
-                prepare()
-                seekTo((startSec * 1000).toInt())
-                start()
-            }
-            isPlaying = true
-            scheduleCheckEnd(endSec)
-        } catch (_: Exception) {
-            // ignore
-        }
-    }
-
-    private fun pausePlayback() {
-        mediaPlayer?.pause()
-        isPlaying = false
-        handler.removeCallbacksAndMessages(null)
-    }
-
-    private fun restartPlayback(startSec: Float, endSec: Float) {
-        pausePlayback()
-        startPlayback(startSec, endSec)
-        updatePlayButton(view?.findViewById(R.id.btn_play) ?: return)
-    }
-
-    private fun scheduleCheckEnd(endSec: Float) {
-        handler.postDelayed({
-            val mp = mediaPlayer ?: return@postDelayed
-            if (mp.isPlaying && mp.currentPosition >= (endSec * 1000).toInt()) {
-                mp.pause()
-                isPlaying = false
-                updatePlayButton(view?.findViewById(R.id.btn_play) ?: return@postDelayed)
-            } else if (isPlaying) {
-                scheduleCheckEnd(endSec)
-            }
-        }, 50)
-    }
-
-    private fun releasePlayer() {
-        mediaPlayer?.release()
-        mediaPlayer = null
-        handler.removeCallbacksAndMessages(null)
-    }
-
-    override fun onDestroyView() {
-        super.onDestroyView()
-        previewJob?.cancel()
-        releasePlayer()
-        ivPreview = null
     }
 
     private fun formatSeconds(sec: Float): String =
@@ -267,15 +323,13 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
         private const val ARG_START_MS = "start_ms"
         private const val ARG_END_MS = "end_ms"
         private const val ARG_VIDEO_PATH = "video_path"
-        private const val ARG_HAS_AUDIO = "has_audio"
         private const val MAX_WINDOW_SECONDS = 10f
 
         fun newInstance(
             durationMs: Long,
             startMs: Long,
             endMs: Long,
-            videoPath: String,
-            hasAudio: Boolean
+            videoPath: String
         ): VideoTrimSheet {
             return VideoTrimSheet().apply {
                 arguments = Bundle().apply {
@@ -283,7 +337,6 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
                     putLong(ARG_START_MS, startMs)
                     putLong(ARG_END_MS, endMs)
                     putString(ARG_VIDEO_PATH, videoPath)
-                    putBoolean(ARG_HAS_AUDIO, hasAudio)
                 }
             }
         }
