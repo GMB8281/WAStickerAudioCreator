@@ -9,4 +9,5 @@ object MediaEncoder {
     external fun nativeEncodeImage(requestJson: String): String
     external fun nativeEncodeAnim(requestJson: String): String
     external fun nativeEncodeOpus(requestJson: String): String
+    external fun nativeTrimOpus(requestJson: String): String
 }
