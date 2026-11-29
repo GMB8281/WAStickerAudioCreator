@@ -57,8 +57,6 @@ try_download() {
 }
 
 # Extracts and moves whichever directory contains $sentinel to $dest.
-# Works with release tarballs (libwebp-1.4.0/...), git archives (libwebp-1.4.0/...)
-# and flat archives (src/... at the root).
 install_tarball() {
     local tarball="$1" sentinel="$2" dest="$3"
     local tmp="vendor/.extract"
@@ -135,15 +133,22 @@ TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/$HOST/bin"
 [ -d "$TOOLCHAIN" ] || { echo "Missing toolchain dir: $TOOLCHAIN" >&2; exit 1; }
 echo ">> NDK: $NDK"
 
+# $1 = Rust target triple, $2 = Android ABI (prebuilt dir), $3 = NDK clang prefix
 build_target() {
     local TRIPLE="$1" ABI="$2" PREFIX="$3"
+    local CC_BIN="$TOOLCHAIN/${PREFIX}${API}-clang"
+    if [ ! -x "$CC_BIN" ]; then
+        echo "ERROR: missing toolchain $CC_BIN" >&2
+        echo "       This NDK does not ship '$ABI'. Remove it from abiFilters in app/build.gradle.kts." >&2
+        exit 1
+    fi
     rustup target add "$TRIPLE"
     local UP UNDER
     UP="$(echo "$TRIPLE" | tr '[:lower:]-' '[:upper:]_')"
     UNDER="$(echo "$TRIPLE" | tr '-' '_')"
-    export "CC_${UNDER}=$TOOLCHAIN/${PREFIX}${API}-clang"
+    export "CC_${UNDER}=$CC_BIN"
     export "AR_${UNDER}=$TOOLCHAIN/llvm-ar"
-    export "CARGO_TARGET_${UP}_LINKER=$TOOLCHAIN/${PREFIX}${API}-clang"
+    export "CARGO_TARGET_${UP}_LINKER=$CC_BIN"
     echo ">> cargo build --release --target $TRIPLE"
     cargo build --release --target "$TRIPLE"
     mkdir -p "prebuilt/$ABI"
@@ -151,7 +156,9 @@ build_target() {
     echo ">> prebuilt/$ABI/libwa_core.a OK"
 }
 
-build_target aarch64-linux-android arm64-v8a aarch64-linux-android
-build_target x86_64-linux-android  x86_64   x86_64-linux-android
+build_target aarch64-linux-android   arm64-v8a   aarch64-linux-android
+build_target armv7-linux-androideabi armeabi-v7a armv7a-linux-androideabi
+build_target x86_64-linux-android    x86_64      x86_64-linux-android
+build_target i686-linux-android      x86         i686-linux-android
 
-echo ">> All done. Now build the app with Gradle."
+echo ">> All done (arm64-v8a, armeabi-v7a, x86_64, x86). Now build with Gradle."

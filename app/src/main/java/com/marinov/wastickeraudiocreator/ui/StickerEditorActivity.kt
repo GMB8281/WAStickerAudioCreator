@@ -36,6 +36,7 @@ class StickerEditorActivity : AppCompatActivity(),
     private lateinit var btnDraw: MaterialButton
     private lateinit var btnText: MaterialButton
     private lateinit var btnColor: MaterialButton
+    private lateinit var btnUndo: MaterialButton
     private lateinit var btnAudioToggle: MaterialButton
     private lateinit var btnAudioTrim: MaterialButton
     private lateinit var btnVideoTrim: MaterialButton
@@ -52,7 +53,6 @@ class StickerEditorActivity : AppCompatActivity(),
     private var audioStartMs: Long? = null
     private var audioEndMs: Long? = null
 
-    // Video source (unified video+audio trimming, always from the original file).
     private var videoFile: File? = null
     private var videoDurationMs = 0L
     private var videoHasAudio = false
@@ -67,14 +67,9 @@ class StickerEditorActivity : AppCompatActivity(),
     private var progressSheet: ProgressSheet? = null
 
     private val palette = intArrayOf(
-        Color.WHITE,
-        Color.BLACK,
-        0xFFFF5252.toInt(),
-        0xFFFFAB40.toInt(),
-        0xFFFFFF00.toInt(),
-        0xFF69F0AE.toInt(),
-        0xFF40C4FF.toInt(),
-        0xFFE040FB.toInt()
+        Color.WHITE, Color.BLACK,
+        0xFFFF5252.toInt(), 0xFFFFAB40.toInt(), 0xFFFFFF00.toInt(),
+        0xFF69F0AE.toInt(), 0xFF40C4FF.toInt(), 0xFFE040FB.toInt()
     )
 
     private val pickOpus =
@@ -128,24 +123,18 @@ class StickerEditorActivity : AppCompatActivity(),
         btnDraw = findViewById(R.id.btn_draw)
         btnText = findViewById(R.id.btn_text)
         btnColor = findViewById(R.id.btn_color)
+        btnUndo = findViewById(R.id.btn_undo)
         btnAudioToggle = findViewById(R.id.btn_audio_toggle)
         btnAudioTrim = findViewById(R.id.btn_audio_trim)
         btnVideoTrim = findViewById(R.id.btn_video_trim)
         btnPrimary = findViewById(R.id.btn_primary)
         etTextEntry = findViewById(R.id.et_text_entry)
-        val btnUndo = findViewById<MaterialButton>(R.id.btn_undo)
         val btnAudioAttach = findViewById<MaterialButton>(R.id.btn_audio_attach)
 
         val webpPath = intent.getStringExtra(EXTRA_WEBP)
-        if (webpPath == null) {
-            cancelAndFinish()
-            return
-        }
+        if (webpPath == null) { cancelAndFinish(); return }
         sourceFile = File(webpPath)
-        sourceBytes = runCatching { sourceFile.readBytes() }.getOrElse {
-            cancelAndFinish()
-            return
-        }
+        sourceBytes = runCatching { sourceFile.readBytes() }.getOrElse { cancelAndFinish(); return }
         info = MediaUtils.parseWebp(sourceBytes)
         if (!info.valid) {
             toast(R.string.only_webp)
@@ -155,10 +144,7 @@ class StickerEditorActivity : AppCompatActivity(),
 
         intent.getStringExtra(EXTRA_OPUS)?.let { path ->
             val f = File(path)
-            if (f.exists()) {
-                opusFile = f
-                audioEnabled = true
-            }
+            if (f.exists()) { opusFile = f; audioEnabled = true }
         }
         intent.getStringExtra(EXTRA_VIDEO)?.let { path ->
             val f = File(path)
@@ -178,6 +164,9 @@ class StickerEditorActivity : AppCompatActivity(),
             if (textEntryVisible) commitTextEntry() else cancelAndFinish()
         }
 
+        canvas.onHistoryChanged = { btnUndo.isEnabled = canvas.canUndo() }
+        btnUndo.isEnabled = false
+
         if (info.animated) {
             val anim = MediaUtils.decodeAnimatedDrawable(sourceBytes)
             canvas.setAnimatedSource(anim, info.width, info.height)
@@ -193,17 +182,10 @@ class StickerEditorActivity : AppCompatActivity(),
         }
 
         canvas.onEditTextListener = { op -> openTextEntry(op) }
-        canvas.onBackgroundTapped = {
-            if (textEntryVisible) commitTextEntry()
-        }
+        canvas.onBackgroundTapped = { if (textEntryVisible) commitTextEntry() }
 
         etTextEntry.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_DONE) {
-                commitTextEntry()
-                true
-            } else {
-                false
-            }
+            if (actionId == EditorInfo.IME_ACTION_DONE) { commitTextEntry(); true } else false
         }
 
         btnMove.setOnClickListener {
@@ -217,11 +199,7 @@ class StickerEditorActivity : AppCompatActivity(),
             selectMode(btnDraw)
         }
         btnText.setOnClickListener {
-            if (textEntryVisible) {
-                commitTextEntry()
-            } else {
-                openTextEntry(canvas.getSelectedText())
-            }
+            if (textEntryVisible) commitTextEntry() else openTextEntry(canvas.getSelectedText())
         }
         btnUndo.setOnClickListener {
             if (textEntryVisible) commitTextEntry()
@@ -231,7 +209,6 @@ class StickerEditorActivity : AppCompatActivity(),
             colorIndex = (colorIndex + 1) % palette.size
             val color = palette[colorIndex]
             canvas.setColor(color)
-            editingText?.color = color
             if (textEntryVisible) etTextEntry.setTextColor(color)
             btnColor.iconTint = ColorStateList.valueOf(color)
         }
@@ -265,16 +242,10 @@ class StickerEditorActivity : AppCompatActivity(),
     private fun selectMode(selected: MaterialButton) {
         for (b in listOf(btnMove, btnDraw, btnText)) {
             val sel = b == selected
-            val bgAttr = if (sel) {
-                androidx.appcompat.R.attr.colorPrimary
-            } else {
-                com.google.android.material.R.attr.colorSecondaryContainer
-            }
-            val fgAttr = if (sel) {
-                com.google.android.material.R.attr.colorOnPrimary
-            } else {
-                com.google.android.material.R.attr.colorOnSecondaryContainer
-            }
+            val bgAttr = if (sel) androidx.appcompat.R.attr.colorPrimary
+            else com.google.android.material.R.attr.colorSecondaryContainer
+            val fgAttr = if (sel) com.google.android.material.R.attr.colorOnPrimary
+            else com.google.android.material.R.attr.colorOnSecondaryContainer
             b.backgroundTintList = ColorStateList.valueOf(MaterialColors.getColor(b, bgAttr))
             b.iconTint = ColorStateList.valueOf(MaterialColors.getColor(b, fgAttr))
         }
@@ -284,29 +255,22 @@ class StickerEditorActivity : AppCompatActivity(),
         btnAudioToggle.setIconResource(
             if (audioEnabled && opusFile != null) R.drawable.ic_audio else R.drawable.ic_audio_off
         )
-        // Unified cut: audio coming from the video is trimmed by the video timeline.
         btnAudioTrim.visibility =
             if (opusFile != null && !audioFromVideo) View.VISIBLE else View.GONE
         btnVideoTrim.visibility = if (videoFile != null) View.VISIBLE else View.GONE
     }
 
     // ------------------------------------------------------------------
-    // Audio timeline (always absolute into the ORIGINAL opus)
+    // Audio timeline
     // ------------------------------------------------------------------
 
     private fun openAudioTrim() {
         val file = opusFile ?: return
         val bytes = runCatching { file.readBytes() }.getOrNull() ?: return
         val durationMs = MediaUtils.opusDurationMs(bytes)
-        if (durationMs <= 0) {
-            toast(R.string.invalid_image)
-            return
-        }
+        if (durationMs <= 0) { toast(R.string.invalid_image); return }
         AudioTrimSheet.newInstance(
-            durationMs,
-            file.absolutePath,
-            audioStartMs ?: 0L,
-            audioEndMs ?: 0L
+            durationMs, file.absolutePath, audioStartMs ?: 0L, audioEndMs ?: 0L
         ).show(supportFragmentManager, AudioTrimSheet.TAG)
     }
 
@@ -316,23 +280,18 @@ class StickerEditorActivity : AppCompatActivity(),
     }
 
     // ------------------------------------------------------------------
-    // Video timeline (unified video + audio cut, re-encoded from the original)
+    // Video timeline (unified cut, re-encoded from the original)
     // ------------------------------------------------------------------
 
     private fun openVideoTrim() {
         val video = videoFile ?: return
-        if (videoDurationMs <= 0) {
-            toast(R.string.conversion_failed)
-            return
-        }
+        if (videoDurationMs <= 0) { toast(R.string.conversion_failed); return }
         if (exporting) return
         VideoTrimSheet.newInstance(videoDurationMs, windowStartMs, windowEndMs, video.absolutePath)
             .show(supportFragmentManager, VideoTrimSheet.TAG)
     }
 
-    override fun onVideoTrimSelected(startMs: Long, endMs: Long) {
-        applyVideoWindow(startMs, endMs)
-    }
+    override fun onVideoTrimSelected(startMs: Long, endMs: Long) = applyVideoWindow(startMs, endMs)
 
     private fun applyVideoWindow(startMs: Long, endMs: Long) {
         val video = videoFile ?: return
@@ -341,14 +300,12 @@ class StickerEditorActivity : AppCompatActivity(),
         exporting = true
         btnPrimary.isEnabled = false
         progressSheet = ProgressSheet.newInstance(
-            getString(R.string.converting),
-            getString(R.string.trimming_video)
+            getString(R.string.converting), getString(R.string.trimming_video)
         )
         progressSheet?.show(supportFragmentManager, ProgressSheet.TAG)
         lifecycleScope.launch {
             try {
                 val includeAudio = videoHasAudio && audioFromVideo
-                // ALWAYS from the original video, never from the previous cut.
                 val conv = MediaConverter.convertVideo(
                     this@StickerEditorActivity, video, startMs, endMs, includeAudio
                 ) {}
@@ -366,7 +323,6 @@ class StickerEditorActivity : AppCompatActivity(),
                 if (includeAudio) {
                     opusFile = conv.opus
                     audioEnabled = audioEnabled && conv.opus != null
-                    // The new opus already IS the window: no extra audio trim.
                     audioStartMs = null
                     audioEndMs = null
                 }
@@ -420,10 +376,9 @@ class StickerEditorActivity : AppCompatActivity(),
         val editing = editingText
         editingText = null
         if (editing != null) {
-            if (text.isEmpty()) {
-                canvas.removeText(editing)
-            } else {
-                editing.text = text
+            if (text.isEmpty()) canvas.removeText(editing)
+            else {
+                canvas.setText(editing, text)   // recorded in the undo history
                 canvas.selectText(editing)
             }
         } else if (text.isNotEmpty()) {
@@ -438,8 +393,7 @@ class StickerEditorActivity : AppCompatActivity(),
     private fun updateTextEntrySize() {
         val op = editingText
         if (op != null && canvas.width > 0) {
-            val k = canvas.width / 512f
-            etTextEntry.setTextSize(TypedValue.COMPLEX_UNIT_PX, op.size * k)
+            etTextEntry.setTextSize(TypedValue.COMPLEX_UNIT_PX, op.size * (canvas.width / 512f))
         } else {
             etTextEntry.textSize = 32f
         }
@@ -447,22 +401,13 @@ class StickerEditorActivity : AppCompatActivity(),
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (textEntryVisible) {
-            commitTextEntry()
-        } else {
-            cancelAndFinish()
-        }
+        if (textEntryVisible) commitTextEntry() else cancelAndFinish()
     }
 
     // ------------------------------------------------------------------
     // Export
     // ------------------------------------------------------------------
 
-    /**
-     * Single source of truth for the final audio: applies the CURRENT window
-     * to the ORIGINAL opus (native, no re-encode). Returns the same instance
-     * when nothing needs to be cut, so callers can detect a pristine audio.
-     */
     private suspend fun resolveFinalAudio(src: File?): File? {
         if (src == null) return null
         return withContext(Dispatchers.IO) {
@@ -490,15 +435,13 @@ class StickerEditorActivity : AppCompatActivity(),
             try {
                 val animated = info.animated
                 val enabledOpus = opusFile?.takeIf { audioEnabled }
-                // Applied to BOTH the static and the animated path.
                 val finalOpus = resolveFinalAudio(enabledOpus)
                 val audioUntouched = finalOpus == null || finalOpus === enabledOpus
 
                 val finalWebpBytes: ByteArray
                 if (animated) {
                     val pristine = !canvas.imageEdited() &&
-                            info.width == 512 &&
-                            info.height == 512 &&
+                            info.width == 512 && info.height == 512 &&
                             (finalOpus == null || (audioFromVideo && audioUntouched))
                     if (pristine) {
                         finalWebpBytes = sourceBytes
@@ -511,7 +454,7 @@ class StickerEditorActivity : AppCompatActivity(),
                             overlay = overlay,
                             matrix = matrix,
                             opusFile = finalOpus,
-                            audioStartMs = null,   // already resolved above
+                            audioStartMs = null,
                             audioEndMs = null
                         )
                         finalWebpBytes = result.webpBytes

@@ -10,6 +10,7 @@ object PackRepository {
     private lateinit var repoDir: File
     lateinit var mediaDir: File
         private set
+
     private val packs = mutableListOf<StickerPack>()
 
     @Synchronized
@@ -36,9 +37,26 @@ object PackRepository {
         val pack = packs.find { it.id == packId } ?: return
         val st = pack.stickers.find { it.id == stickerId } ?: return
         pack.stickers.remove(st)
+        deleteMedia(st)
+        save()
+    }
+
+    /**
+     * Deletes the pack from the app data (metadata + every media file).
+     * Independent from WhatsApp: callers run this even if the WhatsApp
+     * removal failed or WhatsApp was relaunched by the native operation.
+     */
+    @Synchronized
+    fun removePack(packId: String) {
+        val pack = packs.find { it.id == packId } ?: return
+        for (st in pack.stickers) deleteMedia(st)
+        packs.remove(pack)
+        save()
+    }
+
+    private fun deleteMedia(st: Sticker) {
         runCatching { File(mediaDir, st.webpFile).delete() }
         st.opusFile?.let { runCatching { File(mediaDir, it).delete() } }
-        save()
     }
 
     fun mediaFile(name: String): File = File(mediaDir, name)

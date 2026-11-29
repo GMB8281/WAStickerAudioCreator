@@ -15,6 +15,7 @@ import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.marinov.wastickeraudiocreator.R
+import com.marinov.wastickeraudiocreator.stickers.MediaCache
 import com.marinov.wastickeraudiocreator.stickers.MediaConverter
 import com.marinov.wastickeraudiocreator.stickers.MediaUtils
 import com.marinov.wastickeraudiocreator.stickers.Sticker
@@ -58,18 +59,17 @@ class CreateStickerSheet : BottomSheetDialogFragment() {
 
     private val editorLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val appCtx = requireContext().applicationContext
             if (result.resultCode == Activity.RESULT_OK) {
                 val json = result.data?.getStringExtra(StickerEditorActivity.EXTRA_STICKER)
                 if (json != null) {
                     val st = Sticker.fromJson(JSONObject(json))
                     (requireActivity() as? StickerReceiver)?.onStickerCreated(st)
-                    dismissAllowingStateLoss()
-                    return@registerForActivityResult
                 }
             }
-            // Back / cancelled in the editor: the whole creation flow closes,
-            // never leaving the media-picker or conversion sheet behind.
+            // Created or cancelled: the flow is over, drop every render leftover.
             job?.cancel()
+            MediaCache.purgeLater(appCtx)
             dismissAllowingStateLoss()
         }
 
@@ -92,9 +92,7 @@ class CreateStickerSheet : BottomSheetDialogFragment() {
         view.findViewById<MaterialButton>(R.id.btn_audio_yes).setOnClickListener {
             pickAudio.launch(arrayOf("audio/*", "application/ogg", "application/octet-stream"))
         }
-        view.findViewById<MaterialButton>(R.id.btn_audio_no).setOnClickListener {
-            openEditor(null)
-        }
+        view.findViewById<MaterialButton>(R.id.btn_audio_no).setOnClickListener { openEditor(null) }
     }
 
     private fun showStep(step: View) {
@@ -177,11 +175,8 @@ class CreateStickerSheet : BottomSheetDialogFragment() {
                         pendingVideoHasAudio = probe.hasAudio
                         pendingWindowStart = conv.startMs
                         pendingWindowEnd = conv.endMs
-                        if (probe.hasAudio && conv.opus != null) {
-                            openEditor(conv.opus)
-                        } else {
-                            showStep(stepAskAudio)
-                        }
+                        if (probe.hasAudio && conv.opus != null) openEditor(conv.opus)
+                        else showStep(stepAskAudio)
                     }
                     MediaConverter.Kind.AUDIO, MediaConverter.Kind.OPUS -> {
                         probe.file.delete()
@@ -200,10 +195,7 @@ class CreateStickerSheet : BottomSheetDialogFragment() {
 
     private fun handleAudioPick(uri: Uri) {
         val ctx = requireContext().applicationContext
-        if (pendingWebp == null) {
-            showStep(stepChooseMedia)
-            return
-        }
+        if (pendingWebp == null) { showStep(stepChooseMedia); return }
         beginConversion(R.string.converting_audio)
         job?.cancel()
         job = lifecycleScope.launch {

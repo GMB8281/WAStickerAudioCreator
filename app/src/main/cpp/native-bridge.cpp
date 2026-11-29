@@ -11,6 +11,8 @@ char* wa_encode_image(const char* req);
 char* wa_encode_anim(const char* req);
 char* wa_encode_opus(const char* req);
 char* wa_trim_opus(const char* req);
+char* wa_list_backups(const char* req);
+char* wa_restore_backup(const char* req);
 void  wa_free_string(char* p);
 }
 
@@ -50,6 +52,16 @@ Java_com_marinov_wastickeraudiocreator_whatsapp_WhatsAppBridge_nativeInjectFavor
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_marinov_wastickeraudiocreator_whatsapp_WhatsAppBridge_nativeRemovePack(JNIEnv* env, jobject, jstring req) {
     return call1(env, req, wa_remove_pack);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_marinov_wastickeraudiocreator_whatsapp_WhatsAppBridge_nativeListBackups(JNIEnv* env, jobject, jstring req) {
+    return call1(env, req, wa_list_backups);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_marinov_wastickeraudiocreator_whatsapp_WhatsAppBridge_nativeRestoreBackup(JNIEnv* env, jobject, jstring req) {
+    return call1(env, req, wa_restore_backup);
 }
 
 // stickers module: image processing entry point (same .so, separate JNI class).

@@ -9,10 +9,10 @@ import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.marinov.wastickeraudiocreator.R
+import com.marinov.wastickeraudiocreator.stickers.MediaCache
 import com.marinov.wastickeraudiocreator.stickers.PackRepository
 import com.marinov.wastickeraudiocreator.whatsapp.WhatsAppManager
 import kotlinx.coroutines.launch
-
 class MainActivity : AppCompatActivity() {
 
     private lateinit var bottomNav: BottomNavigationView
@@ -24,6 +24,9 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<MaterialToolbar>(R.id.toolbar).title = getString(R.string.app_name)
         bottomNav = findViewById(R.id.bottom_nav)
+
+        // Drop render leftovers from previous sessions (crash/kill safe).
+        MediaCache.purgeLater(this)
 
         if (savedInstanceState == null) {
             supportFragmentManager.beginTransaction()
@@ -37,6 +40,14 @@ class MainActivity : AppCompatActivity() {
                     if (supportFragmentManager.findFragmentById(R.id.fragment_container) !is PacksFragment) {
                         supportFragmentManager.beginTransaction()
                             .replace(R.id.fragment_container, PacksFragment())
+                            .commit()
+                    }
+                    true
+                }
+                R.id.nav_repair -> {
+                    if (supportFragmentManager.findFragmentById(R.id.fragment_container) !is RepairFragment) {
+                        supportFragmentManager.beginTransaction()
+                            .replace(R.id.fragment_container, RepairFragment())
                             .commit()
                     }
                     true
