@@ -7,6 +7,9 @@ char* wa_inject_pack(const char* req);
 char* wa_inject_favorite(const char* req);
 char* wa_remove_pack(const char* req);
 char* wa_overlay_animated(const char* req);
+char* wa_encode_image(const char* req);
+char* wa_encode_anim(const char* req);
+char* wa_encode_opus(const char* req);
 void  wa_free_string(char* p);
 }
 
@@ -52,4 +55,20 @@ Java_com_marinov_wastickeraudiocreator_whatsapp_WhatsAppBridge_nativeRemovePack(
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_marinov_wastickeraudiocreator_stickers_AnimatedWebp_nativeOverlayAnimated(JNIEnv* env, jobject, jstring req) {
     return call1(env, req, wa_overlay_animated);
+}
+
+// media module: native encoders (any format -> WebP / Opus).
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_marinov_wastickeraudiocreator_stickers_MediaEncoder_nativeEncodeImage(JNIEnv* env, jobject, jstring req) {
+    return call1(env, req, wa_encode_image);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_marinov_wastickeraudiocreator_stickers_MediaEncoder_nativeEncodeAnim(JNIEnv* env, jobject, jstring req) {
+    return call1(env, req, wa_encode_anim);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_marinov_wastickeraudiocreator_stickers_MediaEncoder_nativeEncodeOpus(JNIEnv* env, jobject, jstring req) {
+    return call1(env, req, wa_encode_opus);
 }

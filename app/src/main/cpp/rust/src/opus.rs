@@ -1,6 +1,7 @@
 //! Ogg Opus helpers: duration and interval trimming.
 
-fn ogg_crc(data: &[u8]) -> u32 {
+//! Ogg Opus helpers: duration and interval trimming.
+pub(crate) fn ogg_crc(data: &[u8]) -> u32 {
     let mut crc: u32 = 0;
     for &byte in data {
         crc ^= (byte as u32) << 24;

@@ -6,7 +6,7 @@
     <string name="edit_sticker">Edit sticker</string>
     <string name="create_sticker">Create sticker</string>
     <string name="choose_media">Choose media</string>
-    <string name="choose_media_hint">Pick a WebP image (static or animated). You can add an Opus audio next.</string>
+    <string name="choose_media_hint">Pick a photo (JPG, PNG, …), a video (MP4, MKV, …) or an existing WebP sticker. Everything is converted automatically.</string>
     <string name="add_sticker">Add sticker</string>
     <string name="remove_sticker">Remove sticker</string>
     <string name="sticker_options">Sticker options</string>
@@ -43,8 +43,8 @@
     <string name="sticker_removed">Sticker removed</string>
     <string name="pack_saved">Pack saved</string>
     <string name="sticker_created">Sticker created</string>
-    <string name="only_webp">Only WebP files are supported</string>
-    <string name="only_opus">Only .opus (Ogg Opus) audio is supported</string>
+    <string name="only_webp">Could not read this WebP file</string>
+    <string name="only_opus">Could not read this audio file</string>
     <string name="animated_size_error">Animated WebP must be exactly 512×512</string>
     <string name="file_too_big">File is too big (max 500 KB image / 1 MB audio)</string>
     <string name="invalid_image">Could not decode this image</string>
@@ -70,11 +70,8 @@
     <string name="cd_edit_name">Edit pack name</string>
     <string name="cd_edit_publisher">Edit publisher name</string>
     <string name="cd_audio_badge">Has audio</string>
-
     <string name="creating_sticker">Creating sticker…</string>
     <string name="exporting_media">Exporting media…</string>
-
-
     <!-- Audio trim -->
     <string name="trim_audio">Trim audio</string>
     <string name="trim_audio_hint">WhatsApp accepts up to 10 seconds. You can trim even shorter audio.</string>
@@ -82,4 +79,20 @@
     <string name="selected_duration">Selected: %1$s</string>
     <string name="apply">Apply</string>
     <string name="cd_audio_trim">Trim audio</string>
+    <!-- Conversion -->
+    <string name="converting">Converting…</string>
+    <string name="converting_image">Converting image…</string>
+    <string name="converting_video">Converting video…</string>
+    <string name="converting_audio">Converting audio…</string>
+    <string name="conversion_failed">Conversion failed</string>
+    <string name="unsupported_format">Unsupported file format</string>
+    <string name="audio_needs_media">Pick an image or video first — the audio is attached to it.</string>
+    <!-- Video trim -->
+    <string name="trim_video">Trim video</string>
+    <string name="trim_video_hint">Pick up to 10 seconds. Video and audio are cut together.</string>
+    <string name="selected_window">%1$s → %2$s</string>
+    <string name="video_trim_applied">Video window updated</string>
+    <string name="trimming_video">Re-encoding the selected window…</string>
+    <string name="cd_video_trim">Trim video</string>
+    <string name="cd_video_preview">Video frame preview</string>
 </resources>

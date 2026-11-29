@@ -1,25 +1,157 @@
 #!/usr/bin/env bash
-# Builds libwa_core.a (Rust + vendored libwebp) per ABI.
-# Requires: rustup, cargo-ndk, Android NDK, curl, tar.
+# Builds libwa_core.a (with vendored libwebp + libopus) for all app ABIs.
+# Can be run from the project root OR from the rust crate directory.
 set -euo pipefail
-: "${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME, e.g. export ANDROID_NDK_HOME=\$HOME/Android/Sdk/ndk/27.0.12077973}"
-cd "$(dirname "$0")/app/src/main/cpp/rust"
 
-WEBP_VER=1.4.0
-if [ ! -d vendor/libwebp ]; then
-    echo "Fetching libwebp $WEBP_VER ..."
-    mkdir -p vendor
-    curl -L -o /tmp/libwebp.tar.gz \
-        "https://github.com/webmproject/libwebp/archive/refs/tags/v${WEBP_VER}.tar.gz"
-    tar -xzf /tmp/libwebp.tar.gz -C vendor
-    mv "vendor/libwebp-${WEBP_VER}" vendor/libwebp
+WEBP_VERSION="1.4.0"
+OPUS_VERSION="1.5.2"
+API=24
+
+# ---------------------------------------------------------------- locate crate
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+find_crate() {
+    local d hit
+    for d in "$SELF_DIR" "$PWD" "$PWD/app/src/main/cpp/rust" "$SELF_DIR/app/src/main/cpp/rust"; do
+        if [ -f "$d/Cargo.toml" ] && grep -q 'name *= *"wa_core"' "$d/Cargo.toml"; then
+            (cd "$d" && pwd)
+            return 0
+        fi
+    done
+    hit="$(find "$PWD" -maxdepth 7 -type f -path '*/cpp/rust/Cargo.toml' 2>/dev/null | head -1)"
+    if [ -n "$hit" ]; then
+        dirname "$hit"
+        return 0
+    fi
+    return 1
+}
+
+CRATE="$(find_crate)" || {
+    echo "ERROR: cannot find the wa_core crate (Cargo.toml)." >&2
+    exit 1
+}
+cd "$CRATE"
+echo ">> crate dir: $CRATE"
+
+for tool in curl tar rustup cargo; do
+    command -v "$tool" >/dev/null 2>&1 || {
+        echo "ERROR: '$tool' not found in PATH." >&2
+        exit 1
+    }
+done
+
+mkdir -p vendor
+
+# ---------------------------------------------------------------- fetch helpers
+try_download() {
+    local url="$1" out="$2"
+    echo "   trying: $url"
+    if curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 "$url" -o "$out"; then
+        if tar -tzf "$out" >/dev/null 2>&1; then
+            return 0
+        fi
+        echo "   downloaded file is not a .tar.gz (ignored)"
+    fi
+    rm -f "$out"
+    return 1
+}
+
+# Extracts and moves whichever directory contains $sentinel to $dest.
+# Works with release tarballs (libwebp-1.4.0/...), git archives (libwebp-1.4.0/...)
+# and flat archives (src/... at the root).
+install_tarball() {
+    local tarball="$1" sentinel="$2" dest="$3"
+    local tmp="vendor/.extract"
+    rm -rf "$tmp"
+    mkdir -p "$tmp"
+    tar -xzf "$tarball" -C "$tmp"
+    local hit root
+    hit="$(find "$tmp" -path "*/$sentinel" | head -1)"
+    if [ -z "$hit" ]; then
+        rm -rf "$tmp"
+        return 1
+    fi
+    root="${hit%/$sentinel}"
+    if [ ! -d "$root" ]; then
+        rm -rf "$tmp"
+        return 1
+    fi
+    rm -rf "$dest"
+    mv "$root" "$dest"
+    rm -rf "$tmp" "$tarball"
+    return 0
+}
+
+fetch_vendor() {
+    local name="$1" dest="$2" sentinel="$3"
+    shift 3
+    if [ -f "$dest/$sentinel" ]; then
+        echo ">> $name already present: $dest"
+        return 0
+    fi
+    echo ">> Fetching $name"
+    local url
+    for url in "$@"; do
+        if try_download "$url" "vendor/_dl.tar.gz"; then
+            if install_tarball "vendor/_dl.tar.gz" "$sentinel" "$dest"; then
+                echo ">> $name OK -> $dest"
+                return 0
+            fi
+            echo "   unexpected archive layout, trying next mirror"
+        fi
+    done
+    rm -f vendor/_dl.tar.gz
+    echo "ERROR: could not fetch $name from any mirror." >&2
+    return 1
+}
+
+fetch_vendor libwebp vendor/libwebp "src/webp/encode.h" \
+    "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-${WEBP_VERSION}.tar.gz" \
+    "https://github.com/webm-project/libwebp/archive/refs/tags/v${WEBP_VERSION}.tar.gz" \
+    "https://github.com/webm-project/libwebp/archive/refs/tags/${WEBP_VERSION}.tar.gz" \
+    "https://chromium.googlesource.com/webm/libwebp/+archive/refs/tags/v${WEBP_VERSION}.tar.gz"
+
+fetch_vendor libopus vendor/libopus "include/opus.h" \
+    "https://downloads.xiph.org/releases/opus/opus-${OPUS_VERSION}.tar.gz" \
+    "https://github.com/xiph/opus/archive/refs/tags/v${OPUS_VERSION}.tar.gz" \
+    "https://github.com/xiph/opus/archive/refs/tags/${OPUS_VERSION}.tar.gz"
+
+# ---------------------------------------------------------------- NDK
+NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK:-}}}"
+if [ -z "$NDK" ]; then
+    SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+    NDK="$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1 || true)"
 fi
+if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+    echo "ERROR: Android NDK not found. Set ANDROID_NDK_HOME." >&2
+    exit 1
+fi
+case "$(uname -s)" in
+    Linux*)  HOST=linux-x86_64 ;;
+    Darwin*) HOST=darwin-x86_64 ;;
+    *) echo "Unsupported host OS" >&2; exit 1 ;;
+esac
+TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/$HOST/bin"
+[ -d "$TOOLCHAIN" ] || { echo "Missing toolchain dir: $TOOLCHAIN" >&2; exit 1; }
+echo ">> NDK: $NDK"
 
-rustup target add aarch64-linux-android x86_64-linux-android
-cargo ndk -t arm64-v8a build --release
-mkdir -p prebuilt/arm64-v8a
-cp target/aarch64-linux-android/release/libwa_core.a prebuilt/arm64-v8a/
-cargo ndk -t x86_64 build --release
-mkdir -p prebuilt/x86_64
-cp target/x86_64-linux-android/release/libwa_core.a prebuilt/x86_64/
-echo "Done. Now build the app with Gradle / Android Studio."
+build_target() {
+    local TRIPLE="$1" ABI="$2" PREFIX="$3"
+    rustup target add "$TRIPLE"
+    local UP UNDER
+    UP="$(echo "$TRIPLE" | tr '[:lower:]-' '[:upper:]_')"
+    UNDER="$(echo "$TRIPLE" | tr '-' '_')"
+    export "CC_${UNDER}=$TOOLCHAIN/${PREFIX}${API}-clang"
+    export "AR_${UNDER}=$TOOLCHAIN/llvm-ar"
+    export "CARGO_TARGET_${UP}_LINKER=$TOOLCHAIN/${PREFIX}${API}-clang"
+    echo ">> cargo build --release --target $TRIPLE"
+    cargo build --release --target "$TRIPLE"
+    mkdir -p "prebuilt/$ABI"
+    cp "target/$TRIPLE/release/libwa_core.a" "prebuilt/$ABI/libwa_core.a"
+    echo ">> prebuilt/$ABI/libwa_core.a OK"
+}
+
+build_target aarch64-linux-android arm64-v8a aarch64-linux-android
+build_target x86_64-linux-android  x86_64   x86_64-linux-android
+
+echo ">> All done. Now build the app with Gradle."
