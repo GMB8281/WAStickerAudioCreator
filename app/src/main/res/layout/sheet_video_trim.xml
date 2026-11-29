@@ -33,7 +33,6 @@
         android:gravity="center"
         android:textAppearance="?attr/textAppearanceBodyMedium"
         android:textColor="?attr/colorOnSurfaceVariant" />
-    <!-- Live video preview of the selected window -->
     <FrameLayout
         android:id="@+id/fl_video_preview"
         android:layout_width="match_parent"
@@ -44,10 +43,8 @@
             android:id="@+id/texture_preview"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:layout_gravity="center"
             android:contentDescription="@string/cd_video_preview" />
     </FrameLayout>
-    <!-- Play/Pause + full-video timeline -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -58,7 +55,7 @@
             android:id="@+id/btn_play"
             style="@style/Widget.App.CircleButton"
             android:contentDescription="@string/cd_audio_toggle"
-            app:icon="@drawable/ic_pause" />
+            app:icon="@drawable/ic_play" />
         <com.google.android.material.slider.RangeSlider
             android:id="@+id/slider_video_trim"
             android:layout_width="0dp"

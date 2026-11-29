@@ -138,18 +138,18 @@ class StickerEditorActivity : AppCompatActivity(),
 
         val webpPath = intent.getStringExtra(EXTRA_WEBP)
         if (webpPath == null) {
-            finish()
+            cancelAndFinish()
             return
         }
         sourceFile = File(webpPath)
         sourceBytes = runCatching { sourceFile.readBytes() }.getOrElse {
-            finish()
+            cancelAndFinish()
             return
         }
         info = MediaUtils.parseWebp(sourceBytes)
         if (!info.valid) {
             toast(R.string.only_webp)
-            finish()
+            cancelAndFinish()
             return
         }
 
@@ -175,11 +175,7 @@ class StickerEditorActivity : AppCompatActivity(),
         toolbar.setNavigationIcon(R.drawable.ic_back)
         toolbar.setNavigationContentDescription(R.string.cd_back)
         toolbar.setNavigationOnClickListener {
-            if (textEntryVisible) {
-                commitTextEntry()
-            } else {
-                finish()
-            }
+            if (textEntryVisible) commitTextEntry() else cancelAndFinish()
         }
 
         if (info.animated) {
@@ -190,7 +186,7 @@ class StickerEditorActivity : AppCompatActivity(),
             val bmp = MediaUtils.decodeFirstFrame(sourceBytes)
             if (bmp == null) {
                 toast(R.string.invalid_image)
-                finish()
+                cancelAndFinish()
                 return
             }
             canvas.setStaticSource(bmp)
@@ -260,6 +256,12 @@ class StickerEditorActivity : AppCompatActivity(),
         btnPrimary.setOnClickListener { createSticker() }
     }
 
+    /** Back always reports CANCELED so the creation sheet closes itself. */
+    private fun cancelAndFinish() {
+        setResult(RESULT_CANCELED)
+        finish()
+    }
+
     private fun selectMode(selected: MaterialButton) {
         for (b in listOf(btnMove, btnDraw, btnText)) {
             val sel = b == selected
@@ -309,7 +311,6 @@ class StickerEditorActivity : AppCompatActivity(),
     }
 
     override fun onAudioTrimSelected(startMs: Long, endMs: Long) {
-        // Replace (never accumulate) the window.
         audioStartMs = startMs
         audioEndMs = endMs
     }
@@ -449,7 +450,7 @@ class StickerEditorActivity : AppCompatActivity(),
         if (textEntryVisible) {
             commitTextEntry()
         } else {
-            super.onBackPressed()
+            cancelAndFinish()
         }
     }
 
