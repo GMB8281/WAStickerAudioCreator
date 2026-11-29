@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -26,10 +27,11 @@ import kotlin.math.sin
 /**
  * Sticker canvas with WhatsApp-like behavior:
  * - Touch target detection: moves/scaling applies to whatever is under the fingers.
- * - one finger move (media or text)
- * - two finger pinch zoom & rotation (media or text)
- * - drawing mode (consumes single finger touches)
- * - overlays live in 512-unit sticker space
+ * - one finger move (media or text), two finger pinch zoom & rotation
+ * - drawing mode
+ * - full undo history: strokes, text add/edit/remove/color and EVERY media
+ *   or text transform. Source swaps (video re-trim) and the audio mute toggle
+ *   are intentionally NOT recorded.
  */
 class StickerCanvasView @JvmOverloads constructor(
     context: Context,
@@ -47,8 +49,10 @@ class StickerCanvasView @JvmOverloads constructor(
         }
 
     var currentColor: Int = Color.WHITE
+
     var onEditTextListener: ((CanvasOp.Text) -> Unit)? = null
     var onBackgroundTapped: (() -> Unit)? = null
+    var onHistoryChanged: (() -> Unit)? = null
 
     var isAnimatedSource: Boolean = false
         private set
@@ -63,7 +67,6 @@ class StickerCanvasView @JvmOverloads constructor(
     internal var animDrawable: Drawable? = null
     internal var srcW = 0
     internal var srcH = 0
-
     internal val baseMatrix = Matrix()
     internal val fitMatrix = Matrix()
 
@@ -71,10 +74,9 @@ class StickerCanvasView @JvmOverloads constructor(
     internal var activeStroke: CanvasOp.Stroke? = null
     internal var selectedText: CanvasOp.Text? = null
     internal var textBeingEdited: CanvasOp.Text? = null
-
     internal var touchTarget: CanvasOp.Text? = null
-    internal val lastTouch = PointF()
 
+    internal val lastTouch = PointF()
     internal var isMultiTouch = false
     internal var pointerId1 = -1
     internal var pointerId2 = -1
@@ -82,30 +84,28 @@ class StickerCanvasView @JvmOverloads constructor(
     internal var lastAngle = 0f
     internal val lastFocus = PointF()
 
+    internal var gestureRecorded = false
+
     internal val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
-
     internal val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.DEFAULT_BOLD
     }
-
     internal val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         color = 0x99FFFFFF.toInt()
         strokeWidth = 3f
         pathEffect = DashPathEffect(floatArrayOf(16f, 12f), 0f)
     }
-
     internal val selPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         color = 0xCCFFFFFF.toInt()
         strokeWidth = 2f
         pathEffect = DashPathEffect(floatArrayOf(10f, 8f), 0f)
     }
-
     internal val placeholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xAAFFFFFF.toInt()
         textSize = 36f
@@ -120,24 +120,79 @@ class StickerCanvasView @JvmOverloads constructor(
             override fun onSingleTapUp(e: MotionEvent): Boolean {
                 if (isMultiTouch) return false
                 if (rect.width() <= 0) return false
-
                 val p = toSticker(e.x, e.y)
                 val hit = hitTest(p)
                 if (hit != null) {
                     selectedText = hit
-                    onEditTextListener?.invoke(hit) // Open keyboard with single tap
-                    return true
+                    onEditTextListener?.invoke(hit)
                 } else {
                     selectedText = null
-                    onBackgroundTapped?.invoke() // Close keyboard if tapping outside text
-                    return true
+                    onBackgroundTapped?.invoke()
                 }
+                return true
             }
         }
     )
 
     private val painter = CanvasPainter(this)
     private val touchHandler = CanvasTouchHandler(this)
+
+    // ------------------------------------------------------------------
+    // Undo history
+    // ------------------------------------------------------------------
+
+    private class Snapshot(val matrix: FloatArray, val ops: List<CanvasOp>)
+
+    private val history = mutableListOf<Snapshot>()
+
+    fun canUndo(): Boolean = history.isNotEmpty()
+
+    internal fun pushHistory() {
+        val v = FloatArray(9)
+        baseMatrix.getValues(v)
+        history.add(Snapshot(v, cloneOps(ops)))
+        if (history.size > MAX_HISTORY) history.removeAt(0)
+        onHistoryChanged?.invoke()
+    }
+
+    internal fun clearHistory() {
+        if (history.isEmpty()) return
+        history.clear()
+        onHistoryChanged?.invoke()
+    }
+
+    /** Called once per gesture, right before the first mutation. */
+    internal fun beginGesture() {
+        gestureRecorded = false
+    }
+
+    internal fun recordGesture() {
+        if (!gestureRecorded) {
+            pushHistory()
+            gestureRecorded = true
+        }
+    }
+
+    fun undo() {
+        val s = history.removeLastOrNull() ?: return
+        baseMatrix.setValues(s.matrix)
+        ops.clear()
+        ops.addAll(s.ops)
+        activeStroke = null
+        selectedText = null
+        textBeingEdited = null
+        onHistoryChanged?.invoke()
+        invalidate()
+    }
+
+    private fun cloneOps(src: List<CanvasOp>): List<CanvasOp> = src.map { op ->
+        when (op) {
+            is CanvasOp.Stroke -> CanvasOp.Stroke(Path(op.path), op.color, op.width)
+            is CanvasOp.Text -> CanvasOp.Text(
+                op.x, op.y, op.text, op.color, op.size, op.rotation
+            )
+        }
+    }
 
     // ------------------------------------------------------------------
     // Source
@@ -152,6 +207,7 @@ class StickerCanvasView @JvmOverloads constructor(
         isAnimatedSource = false
         srcW = b.width
         srcH = b.height
+        clearHistory()          // media swap (trim) is not undoable
         post { resetFit() }
     }
 
@@ -163,13 +219,12 @@ class StickerCanvasView @JvmOverloads constructor(
         isAnimatedSource = true
         srcW = max(1, w)
         srcH = max(1, h)
-
+        clearHistory()          // media swap (trim) is not undoable
         d?.let {
             it.setBounds(0, 0, srcW, srcH)
             it.callback = this
             if (Build.VERSION.SDK_INT >= 28 && it is AnimatedImageDrawable) it.start()
         }
-
         post { resetFit() }
     }
 
@@ -192,13 +247,10 @@ class StickerCanvasView @JvmOverloads constructor(
     // ------------------------------------------------------------------
 
     fun addTextCentered(text: String) {
+        pushHistory()
         val t = CanvasOp.Text(
-            x = 256f,
-            y = 256f,
-            text = text,
-            color = currentColor,
-            size = 48f,
-            rotation = 0f
+            x = 256f, y = 256f, text = text,
+            color = currentColor, size = 48f, rotation = 0f
         )
         ops.add(t)
         selectedText = t
@@ -206,9 +258,19 @@ class StickerCanvasView @JvmOverloads constructor(
     }
 
     fun removeText(op: CanvasOp.Text) {
+        if (!ops.contains(op)) return
+        pushHistory()
         ops.remove(op)
         if (selectedText === op) selectedText = null
         if (textBeingEdited === op) textBeingEdited = null
+        invalidate()
+    }
+
+    /** Commit of the inline text editor (recorded in the undo history). */
+    fun setText(op: CanvasOp.Text, text: String) {
+        if (op.text == text) return
+        pushHistory()
+        op.text = text
         invalidate()
     }
 
@@ -220,23 +282,16 @@ class StickerCanvasView @JvmOverloads constructor(
     fun getSelectedText(): CanvasOp.Text? = selectedText
 
     /**
-     * Applies a color to the selected text if there is one;
+     * Applies a color to the selected/edited text if there is one;
      * always updates currentColor for new text/drawing.
      */
     fun setColor(color: Int) {
         currentColor = color
-        selectedText?.color = color
-        textBeingEdited?.color = color
-        invalidate()
-    }
-
-    fun undo() {
-        if (ops.isNotEmpty()) {
-            val last = ops.removeAt(ops.lastIndex)
-            if (last === selectedText) selectedText = null
-            if (last === textBeingEdited) textBeingEdited = null
+        val target = textBeingEdited ?: selectedText
+        if (target != null && target.color != color) {
+            pushHistory()
+            target.color = color
         }
-        activeStroke = null
         invalidate()
     }
 
@@ -244,18 +299,11 @@ class StickerCanvasView @JvmOverloads constructor(
     // Text editing visibility
     // ------------------------------------------------------------------
 
-    /**
-     * Hides the given text (and its selection box) from the canvas
-     * while the keyboard is open. Pass null for new text creation.
-     */
     fun startEditingText(op: CanvasOp.Text?) {
         textBeingEdited = op
         invalidate()
     }
 
-    /**
-     * Shows the text again after editing is committed/cancelled.
-     */
     fun stopEditingText() {
         textBeingEdited = null
         invalidate()
@@ -288,8 +336,6 @@ class StickerCanvasView @JvmOverloads constructor(
     private fun resetFit() {
         computeRect()
         if (srcW <= 0 || srcH <= 0 || rect.width() <= 0) return
-
-        // contain: whole media centered; smaller ones scaled up.
         val sc = min(rect.width() / srcW, rect.height() / srcH)
         fitMatrix.reset()
         fitMatrix.postScale(sc, sc)
@@ -314,23 +360,16 @@ class StickerCanvasView @JvmOverloads constructor(
     internal fun hitTest(p: PointF): CanvasOp.Text? {
         for (op in ops.asReversed()) {
             if (op is CanvasOp.Text) {
-                // Do not hit-test the text that is currently being edited
                 if (op === textBeingEdited) continue
-
                 textPaint.textSize = op.size
                 val w = textPaint.measureText(op.text)
-
                 val dx = p.x - op.x
                 val dy = p.y - op.y
-
                 val rad = Math.toRadians(op.rotation.toDouble())
                 val c = cos(rad).toFloat()
                 val s = sin(rad).toFloat()
-
-                // Inverse rotate point into text-local space.
                 val lx = dx * c + dy * s
                 val ly = -dx * s + dy * c
-
                 val hitPad = 8f
                 if (lx >= -hitPad && lx <= w + hitPad &&
                     ly >= -op.size && ly <= op.size * 0.35f
@@ -343,48 +382,33 @@ class StickerCanvasView @JvmOverloads constructor(
     }
 
     // ------------------------------------------------------------------
-    // Touch handling (delegated to CanvasTouchHandler)
+    // Touch / drawing
     // ------------------------------------------------------------------
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        return touchHandler.onTouchEvent(event)
-    }
-
-    // ------------------------------------------------------------------
-    // Drawing (delegated to CanvasPainter)
-    // ------------------------------------------------------------------
+    override fun onTouchEvent(event: MotionEvent): Boolean =
+        touchHandler.onTouchEvent(event)
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-
         if (rect.width() <= 0) computeRect()
 
         canvas.save()
         canvas.clipRect(rect)
-
         val bmp = bitmap
         val anim = animDrawable
-
         when {
             bmp != null -> canvas.drawBitmap(bmp, baseMatrix, null)
-
             anim != null -> {
                 canvas.save()
                 canvas.concat(baseMatrix)
                 anim.draw(canvas)
                 canvas.restore()
             }
-
             else -> canvas.drawText(
-                "512 × 512",
-                rect.centerX(),
-                rect.centerY(),
-                placeholderPaint
+                "512 × 512", rect.centerX(), rect.centerY(), placeholderPaint
             )
         }
-
         canvas.restore()
-
         canvas.drawRect(rect, borderPaint)
 
         val k = rect.width() / 512f
@@ -392,10 +416,8 @@ class StickerCanvasView @JvmOverloads constructor(
         canvas.clipRect(rect)
         canvas.translate(rect.left, rect.top)
         canvas.scale(k, k)
-
         painter.drawOps(canvas)
         painter.drawSelection(canvas)
-
         canvas.restore()
     }
 
@@ -407,7 +429,6 @@ class StickerCanvasView @JvmOverloads constructor(
     fun export(): Bitmap {
         val out = Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888)
         val c = Canvas(out)
-
         val bmp = bitmap
         if (bmp != null && rect.width() > 0) {
             val k = 512f / rect.width()
@@ -417,7 +438,6 @@ class StickerCanvasView @JvmOverloads constructor(
             c.drawBitmap(bmp, baseMatrix, null)
             c.restore()
         }
-
         painter.drawOps(c)
         return out
     }
@@ -429,23 +449,11 @@ class StickerCanvasView @JvmOverloads constructor(
         return out
     }
 
-    /**
-     * Source-media -> 512 sticker-space affine matrix:
-     * [a, b, c, d, e, f]
-     *
-     * dstX = a*srcX + b*srcY + c
-     * dstY = d*srcX + e*srcY + f
-     */
     fun baseTransform512(): FloatArray {
-        if (rect.width() <= 0) {
-            return floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f)
-        }
-
+        if (rect.width() <= 0) return floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f)
         val v = FloatArray(9)
         baseMatrix.getValues(v)
-
         val k = 512f / rect.width()
-
         return floatArrayOf(
             v[Matrix.MSCALE_X] * k,
             v[Matrix.MSKEW_X] * k,
@@ -454,5 +462,9 @@ class StickerCanvasView @JvmOverloads constructor(
             v[Matrix.MSCALE_Y] * k,
             (v[Matrix.MTRANS_Y] - rect.top) * k
         )
+    }
+
+    private companion object {
+        const val MAX_HISTORY = 60
     }
 }

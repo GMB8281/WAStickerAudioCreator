@@ -6,18 +6,24 @@ import android.os.Bundle
 import android.view.View
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.marinov.wastickeraudiocreator.R
 import com.marinov.wastickeraudiocreator.stickers.PackRepository
 import com.marinov.wastickeraudiocreator.stickers.Sticker
 import com.marinov.wastickeraudiocreator.stickers.StickerPack
 import com.marinov.wastickeraudiocreator.whatsapp.WhatsAppManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-class PackDetailsActivity : AppCompatActivity(), CreateStickerSheet.StickerReceiver {
+class PackDetailsActivity : AppCompatActivity(),
+    CreateStickerSheet.StickerReceiver,
+    StickerOptionsSheet.Listener,
+    ConfirmSheet.Listener {
 
     private lateinit var pack: StickerPack
     private lateinit var adapter: StickerGridAdapter
@@ -26,9 +32,14 @@ class PackDetailsActivity : AppCompatActivity(), CreateStickerSheet.StickerRecei
     private lateinit var btnPrimary: MaterialButton
     private lateinit var btnRemove: MaterialButton
 
+    private var deleting = false
+    private var pendingStickerId: String? = null
+    private var progressSheet: ProgressSheet? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         PackRepository.init(this)
+
         val id = intent.getStringExtra(EXTRA_ID)
         val p = id?.let { PackRepository.byId(it) }
         if (p == null) { finish(); return }
@@ -48,7 +59,10 @@ class PackDetailsActivity : AppCompatActivity(), CreateStickerSheet.StickerRecei
         btnRemove = findViewById(R.id.btn_remove)
 
         adapter = StickerGridAdapter(
-            onStickerClick = { st -> showStickerOptions(st) },
+            onStickerClick = { st ->
+                StickerOptionsSheet.newInstance(st.id)
+                    .show(supportFragmentManager, StickerOptionsSheet.TAG)
+            },
             onAddClick = { CreateStickerSheet().show(supportFragmentManager, "create_sticker") }
         )
         val rv = findViewById<RecyclerView>(R.id.rv_stickers)
@@ -72,9 +86,12 @@ class PackDetailsActivity : AppCompatActivity(), CreateStickerSheet.StickerRecei
 
         btnPrimary.setOnClickListener { addToWhatsApp() }
         btnRemove.setOnClickListener {
-            confirm(getString(R.string.confirm_remove_pack_title), getString(R.string.confirm_remove_pack_msg)) {
-                removeFromWhatsApp()
-            }
+            ConfirmSheet.newInstance(
+                action = ACTION_DELETE_PACK,
+                title = getString(R.string.confirm_delete_pack_title),
+                message = getString(R.string.confirm_delete_pack_msg),
+                confirmLabel = getString(R.string.delete_pack)
+            ).show(supportFragmentManager, ConfirmSheet.TAG)
         }
     }
 
@@ -88,28 +105,51 @@ class PackDetailsActivity : AppCompatActivity(), CreateStickerSheet.StickerRecei
         tvPublisher.text = pack.publisher
         adapter.submit(pack.stickers)
         btnPrimary.setText(if (pack.addedToWhatsApp) R.string.update_pack else R.string.add_pack)
-        btnRemove.visibility = if (pack.addedToWhatsApp) View.VISIBLE else View.GONE
+        // Deleting is always available, even for packs never sent to WhatsApp.
+        btnRemove.visibility = View.VISIBLE
+        btnRemove.setText(R.string.delete_pack)
     }
 
-    private fun showStickerOptions(st: Sticker) {
-        val options = arrayOf(getString(R.string.remove_sticker), getString(R.string.add_sticker))
-        MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.sticker_options)
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> {
-                        PackRepository.removeSticker(pack.id, st.id)
-                        toast(R.string.sticker_removed)
-                        refresh()
-                    }
-                    1 -> runWhatsAppTask(
-                        getString(R.string.adding_sticker),
-                        { WhatsAppManager.addFavorite(this, st) }
-                    ) { toast(R.string.sticker_added) }
-                }
+    // ------------------------------------------------------------------
+    // Sheets
+    // ------------------------------------------------------------------
+
+    override fun onStickerAction(stickerId: String, action: String) {
+        val st = pack.stickers.find { it.id == stickerId } ?: return
+        when (action) {
+            StickerOptionsSheet.ACTION_FAVORITE -> runWhatsAppTask(
+                getString(R.string.adding_sticker),
+                { WhatsAppManager.addFavorite(this, st) }
+            ) { toast(R.string.sticker_added) }
+
+            StickerOptionsSheet.ACTION_REMOVE -> {
+                pendingStickerId = stickerId
+                ConfirmSheet.newInstance(
+                    action = ACTION_REMOVE_STICKER,
+                    title = getString(R.string.confirm_remove_sticker_title),
+                    message = getString(R.string.confirm_remove_sticker_msg),
+                    confirmLabel = getString(R.string.remove_sticker)
+                ).show(supportFragmentManager, ConfirmSheet.TAG)
             }
-            .show()
+        }
     }
+
+    override fun onConfirm(action: String) {
+        when (action) {
+            ACTION_DELETE_PACK -> deletePack()
+            ACTION_REMOVE_STICKER -> {
+                val id = pendingStickerId ?: return
+                pendingStickerId = null
+                PackRepository.removeSticker(pack.id, id)
+                toast(R.string.sticker_removed)
+                refresh()
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // WhatsApp add / update
+    // ------------------------------------------------------------------
 
     private fun addToWhatsApp() {
         if (pack.stickers.isEmpty()) { toast(R.string.stickers_required); return }
@@ -126,15 +166,48 @@ class PackDetailsActivity : AppCompatActivity(), CreateStickerSheet.StickerRecei
         }
     }
 
-    private fun removeFromWhatsApp() {
-        runWhatsAppTask(
-            getString(R.string.removing_pack),
-            { WhatsAppManager.removePack(this, pack.id) }
-        ) {
-            pack.addedToWhatsApp = false
-            PackRepository.upsert(pack)
-            toast(R.string.pack_removed)
-            refresh()
+    /**
+     * Removes from WhatsApp (when it was added) AND from the app data.
+     * The local removal is unconditional and runs AFTER the native call has
+     * fully returned, so WhatsApp being force-stopped/relaunched by the Rust
+     * side can never interrupt it — and it also runs when the WhatsApp
+     * removal fails.
+     */
+    private fun deletePack() {
+        if (deleting) return
+        deleting = true
+        btnPrimary.isEnabled = false
+        btnRemove.isEnabled = false
+        progressSheet = ProgressSheet.newInstance(getString(R.string.deleting_pack))
+        progressSheet?.show(supportFragmentManager, ProgressSheet.TAG)
+
+        val appCtx = applicationContext
+        val packId = pack.id
+        val wasAdded = pack.addedToWhatsApp
+
+        lifecycleScope.launch {
+            var waError: String? = null
+            if (wasAdded) {
+                waError = try {
+                    val r = WhatsAppManager.removePack(appCtx, packId)
+                    if (r.ok) null else (r.error ?: "unknown error")
+                } catch (e: Exception) {
+                    e.message ?: "error"
+                }
+            }
+            // Always delete locally, no matter what happened above.
+            withContext(Dispatchers.IO) { PackRepository.removePack(packId) }
+
+            progressSheet?.dismissAllowingStateLoss()
+            progressSheet = null
+            deleting = false
+
+            if (waError != null) {
+                toast(getString(R.string.pack_deleted_local_only, waError))
+            } else {
+                toast(R.string.pack_deleted)
+            }
+            finish()
         }
     }
 
@@ -147,6 +220,9 @@ class PackDetailsActivity : AppCompatActivity(), CreateStickerSheet.StickerRecei
 
     companion object {
         private const val EXTRA_ID = "pack_id"
+        const val ACTION_DELETE_PACK = "delete_pack"
+        const val ACTION_REMOVE_STICKER = "remove_sticker"
+
         fun start(ctx: Context, packId: String) {
             ctx.startActivity(Intent(ctx, PackDetailsActivity::class.java).putExtra(EXTRA_ID, packId))
         }
