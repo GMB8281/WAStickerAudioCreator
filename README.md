@@ -78,21 +78,6 @@ The project configures builds for the `arm64-v8a` and `x86_64` architectures.
 
 **Unrooted devices are not supported.** WhatsApp Business and modified or cloned clients are not covered by the current implementation.
 
-## Media formats and limits
-
-| Content | Format / limit |
-|---|---|
-| Image | WebP |
-| Export dimensions | 512 × 512 |
-| Maximum WebP size | 500 KB |
-| Audio | Ogg/Opus |
-| Maximum audio size | 1 MB |
-| Animation | Animated WebP |
-| Animated export target frame rate | 10 FPS |
-| Maximum animated export duration | 10 seconds |
-
-Audio must be an Ogg file containing Opus. Other formats are not accepted directly by the current importer.
-
 ## How to use
 
 1. Install and open WAStickerAudioCreator.
