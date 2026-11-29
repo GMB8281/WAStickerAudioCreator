@@ -1,4 +1,5 @@
 mod anim;
+mod media;
 mod ops;
 mod opus;
 mod shell;
@@ -56,4 +57,22 @@ pub extern "C" fn wa_remove_pack(req: *const c_char) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn wa_overlay_animated(req: *const c_char) -> *mut c_char {
     out(anim::overlay_animated(&to_str(req)))
+}
+
+/// Any common image format (or raw RGBA) -> 512x512 static/animated WebP.
+#[no_mangle]
+pub extern "C" fn wa_encode_image(req: *const c_char) -> *mut c_char {
+    out(media::encode_image(&to_str(req)))
+}
+
+/// Raw RGBA video frames -> animated WebP (10 fps, <= 10 s, <= 500 KB).
+#[no_mangle]
+pub extern "C" fn wa_encode_anim(req: *const c_char) -> *mut c_char {
+    out(media::encode_anim(&to_str(req)))
+}
+
+/// Raw s16le mono PCM -> Ogg Opus.
+#[no_mangle]
+pub extern "C" fn wa_encode_opus(req: *const c_char) -> *mut c_char {
+    out(media::encode_opus(&to_str(req)))
 }

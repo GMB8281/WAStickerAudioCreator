@@ -7,11 +7,9 @@
     android:paddingStart="24dp"
     android:paddingEnd="24dp"
     android:paddingBottom="32dp">
-
     <com.google.android.material.bottomsheet.BottomSheetDragHandleView
         android:layout_width="match_parent"
         android:layout_height="wrap_content" />
-
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -19,14 +17,12 @@
         android:text="@string/create_sticker"
         android:textAppearance="?attr/textAppearanceHeadlineSmall"
         android:textColor="?attr/colorOnSurface" />
-
-    <!-- Step 1: choose media -->
+    <!-- Step 1: choose media (any format) -->
     <LinearLayout
         android:id="@+id/step_choose_media"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical">
-
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -35,7 +31,6 @@
             android:text="@string/choose_media_hint"
             android:textAppearance="?attr/textAppearanceBodyMedium"
             android:textColor="?attr/colorOnSurfaceVariant" />
-
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_choose_media"
             android:layout_width="match_parent"
@@ -44,15 +39,40 @@
             android:text="@string/choose_media"
             app:icon="@drawable/ic_add_sticker" />
     </LinearLayout>
-
-    <!-- Step 2: ask about audio -->
+    <!-- Step 2: converting (loading lives inside this sheet) -->
+    <LinearLayout
+        android:id="@+id/step_converting"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:visibility="gone">
+        <TextView
+            android:id="@+id/tv_convert_label"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:gravity="center"
+            android:text="@string/converting"
+            android:textAppearance="?attr/textAppearanceBodyMedium"
+            android:textColor="?attr/colorOnSurfaceVariant" />
+        <com.google.android.material.progressindicator.LinearProgressIndicator
+            android:id="@+id/progress_convert"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:layout_marginBottom="16dp"
+            android:indeterminate="true"
+            android:max="100"
+            app:trackThickness="6dp"
+            app:trackCornerRadius="3dp" />
+    </LinearLayout>
+    <!-- Step 3: ask about audio -->
     <LinearLayout
         android:id="@+id/step_ask_audio"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
         android:visibility="gone">
-
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -61,14 +81,12 @@
             android:text="@string/will_have_audio"
             android:textAppearance="?attr/textAppearanceBodyMedium"
             android:textColor="?attr/colorOnSurfaceVariant" />
-
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_audio_yes"
             android:layout_width="match_parent"
             android:layout_height="56dp"
             android:layout_marginTop="24dp"
             android:text="@string/yes" />
-
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_audio_no"
             android:layout_width="match_parent"

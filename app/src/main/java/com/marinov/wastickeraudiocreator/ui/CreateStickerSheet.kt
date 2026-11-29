@@ -3,17 +3,26 @@ package com.marinov.wastickeraudiocreator.ui
 import android.app.Activity
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.marinov.wastickeraudiocreator.R
+import com.marinov.wastickeraudiocreator.stickers.MediaConverter
 import com.marinov.wastickeraudiocreator.stickers.MediaUtils
 import com.marinov.wastickeraudiocreator.stickers.Sticker
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
+import kotlin.math.min
 
 class CreateStickerSheet : BottomSheetDialogFragment() {
 
@@ -22,18 +31,29 @@ class CreateStickerSheet : BottomSheetDialogFragment() {
     }
 
     private var pendingWebp: File? = null
+    private var pendingVideo: File? = null
+    private var pendingVideoDuration = 0L
+    private var pendingVideoHasAudio = false
+    private var pendingWindowStart = 0L
+    private var pendingWindowEnd = 0L
 
     private lateinit var stepChooseMedia: View
     private lateinit var stepAskAudio: View
+    private lateinit var stepConverting: View
+    private lateinit var tvConvertLabel: TextView
+    private lateinit var progressConvert: LinearProgressIndicator
 
-    private val pickWebp =
+    private val main = Handler(Looper.getMainLooper())
+    private var job: Job? = null
+
+    private val pickMedia =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            uri?.let { handleWebp(it) }
+            uri?.let { handleMedia(it) }
         }
 
-    private val pickOpus =
+    private val pickAudio =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            uri?.let { handleOpus(it) }
+            uri?.let { handleAudioPick(it) }
         }
 
     private val editorLauncher =
@@ -57,84 +77,174 @@ class CreateStickerSheet : BottomSheetDialogFragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         stepChooseMedia = view.findViewById(R.id.step_choose_media)
         stepAskAudio = view.findViewById(R.id.step_ask_audio)
+        stepConverting = view.findViewById(R.id.step_converting)
+        tvConvertLabel = view.findViewById(R.id.tv_convert_label)
+        progressConvert = view.findViewById(R.id.progress_convert)
 
         view.findViewById<MaterialButton>(R.id.btn_choose_media).setOnClickListener {
-            // octet-stream fallback: many providers report unknown MIME for .webp;
-            // we strictly validate the RIFF/WEBP magic afterwards.
-            pickWebp.launch(arrayOf("image/webp", "application/octet-stream"))
+            // Any format: photos, videos, existing WebP stickers. The probe +
+            // native converters normalize everything to WebP/Opus.
+            pickMedia.launch(arrayOf("*/*"))
         }
-
         view.findViewById<MaterialButton>(R.id.btn_audio_yes).setOnClickListener {
-            pickOpus.launch(
-                arrayOf(
-                    "audio/ogg",
-                    "audio/opus",
-                    "application/ogg",
-                    "application/octet-stream"
-                )
-            )
+            pickAudio.launch(arrayOf("audio/*", "application/ogg", "application/octet-stream"))
         }
-
         view.findViewById<MaterialButton>(R.id.btn_audio_no).setOnClickListener {
             openEditor(null)
         }
     }
 
-    private fun showAudioStep() {
-        stepChooseMedia.visibility = View.GONE
-        stepAskAudio.visibility = View.VISIBLE
+    private fun showStep(step: View) {
+        for (s in listOf(stepChooseMedia, stepAskAudio, stepConverting)) {
+            s.visibility = if (s === step) View.VISIBLE else View.GONE
+        }
     }
 
-    private fun handleWebp(uri: Uri) {
-        val ctx = requireContext()
-        val file = runCatching { MediaUtils.copyUriToCache(ctx, uri, "webp") }.getOrNull()
-        if (file == null) {
-            ctx.toast(R.string.invalid_image)
-            return
+    private fun progress(p: Int) {
+        main.post {
+            if (!isAdded || view == null) return@post
+            progressConvert.isIndeterminate = false
+            progressConvert.setProgressCompat(p.coerceIn(0, 100), true)
         }
-
-        val bytes = file.readBytes()
-        val info = MediaUtils.parseWebp(bytes)
-        if (!info.valid) {
-            ctx.toast(R.string.only_webp)
-            file.delete()
-            return
-        }
-
-        // Accept ANY dimensions (static or animated). The canvas fits/centers the
-        // image; the export normalizes static stickers to 512x512.
-        pendingWebp = file
-        showAudioStep()
     }
 
-    private fun handleOpus(uri: Uri) {
-        val ctx = requireContext()
-        val file = runCatching { MediaUtils.copyUriToCache(ctx, uri, "opus") }.getOrNull()
-        if (file == null) {
-            ctx.toast(R.string.only_opus)
+    private fun label(resId: Int) {
+        main.post {
+            if (!isAdded || view == null) return@post
+            tvConvertLabel.setText(resId)
+        }
+    }
+
+    private fun fail(msg: String) {
+        main.post {
+            if (!isAdded) return@post
+            context?.toast(msg)
+            showStep(stepChooseMedia)
+        }
+    }
+
+    private fun beginConversion(labelRes: Int) {
+        showStep(stepConverting)
+        progressConvert.isIndeterminate = true
+        tvConvertLabel.setText(labelRes)
+    }
+
+    private fun handleMedia(uri: Uri) {
+        val ctx = requireContext().applicationContext
+        beginConversion(R.string.converting)
+        job?.cancel()
+        job = lifecycleScope.launch {
+            try {
+                val probe = MediaConverter.probe(ctx, uri)
+                when (probe.kind) {
+                    MediaConverter.Kind.WEBP -> {
+                        val bytes = probe.file.readBytes()
+                        if (!MediaUtils.parseWebp(bytes).valid) {
+                            probe.file.delete()
+                            fail(getString(R.string.only_webp))
+                            return@launch
+                        }
+                        pendingWebp = probe.file
+                        pendingVideo = null
+                        pendingVideoDuration = 0L
+                        pendingVideoHasAudio = false
+                        showStep(stepAskAudio)
+                    }
+                    MediaConverter.Kind.IMAGE -> {
+                        label(R.string.converting_image)
+                        val webp = MediaConverter.convertImage(ctx, probe.file) { progress(it) }
+                        probe.file.delete()
+                        pendingWebp = webp
+                        pendingVideo = null
+                        pendingVideoDuration = 0L
+                        pendingVideoHasAudio = false
+                        showStep(stepAskAudio)
+                    }
+                    MediaConverter.Kind.VIDEO -> {
+                        label(R.string.converting_video)
+                        val dur = probe.durationMs
+                        val end = if (dur > 0) min(dur, MediaConverter.MAX_WINDOW_MS)
+                        else MediaConverter.MAX_WINDOW_MS
+                        val conv = MediaConverter.convertVideo(
+                            ctx, probe.file, 0, end, probe.hasAudio
+                        ) { progress(it) }
+                        pendingWebp = conv.webp
+                        pendingVideo = probe.file
+                        pendingVideoDuration = dur
+                        pendingVideoHasAudio = probe.hasAudio
+                        pendingWindowStart = conv.startMs
+                        pendingWindowEnd = conv.endMs
+                        if (probe.hasAudio && conv.opus != null) {
+                            // Video with sound: audio is already attached, no question.
+                            openEditor(conv.opus)
+                        } else {
+                            showStep(stepAskAudio)
+                        }
+                    }
+                    MediaConverter.Kind.AUDIO, MediaConverter.Kind.OPUS -> {
+                        probe.file.delete()
+                        fail(getString(R.string.audio_needs_media))
+                    }
+                    MediaConverter.Kind.UNKNOWN -> {
+                        probe.file.delete()
+                        fail(getString(R.string.unsupported_format))
+                    }
+                }
+            } catch (e: Exception) {
+                fail(e.message ?: getString(R.string.conversion_failed))
+            }
+        }
+    }
+
+    private fun handleAudioPick(uri: Uri) {
+        val ctx = requireContext().applicationContext
+        if (pendingWebp == null) {
+            showStep(stepChooseMedia)
             return
         }
-
-        val bytes = file.readBytes()
-        if (!MediaUtils.isOggOpus(bytes)) {
-            ctx.toast(R.string.only_opus)
-            file.delete()
-            return
+        beginConversion(R.string.converting_audio)
+        job?.cancel()
+        job = lifecycleScope.launch {
+            try {
+                val probe = MediaConverter.probe(ctx, uri)
+                val opus = when (probe.kind) {
+                    MediaConverter.Kind.OPUS,
+                    MediaConverter.Kind.AUDIO,
+                    MediaConverter.Kind.VIDEO ->
+                        MediaConverter.convertAudio(ctx, probe.file) { progress(it) }
+                    else -> {
+                        probe.file.delete()
+                        fail(getString(R.string.unsupported_format))
+                        return@launch
+                    }
+                }
+                if (opus !== probe.file) probe.file.delete()
+                openEditor(opus)
+            } catch (e: Exception) {
+                fail(e.message ?: getString(R.string.conversion_failed))
+            }
         }
-
-        if (bytes.size > MediaUtils.MAX_AUDIO_BYTES) {
-            ctx.toast(R.string.file_too_big)
-            file.delete()
-            return
-        }
-
-        openEditor(file)
     }
 
     private fun openEditor(opus: File?) {
         val webp = pendingWebp ?: return
         editorLauncher.launch(
-            StickerEditorActivity.intent(requireContext(), webp.absolutePath, opus?.absolutePath)
+            StickerEditorActivity.intent(
+                requireContext(),
+                webp.absolutePath,
+                opus?.absolutePath,
+                pendingVideo?.absolutePath,
+                pendingVideoDuration,
+                pendingVideoHasAudio,
+                pendingWindowStart,
+                pendingWindowEnd
+            )
         )
+    }
+
+    override fun onDestroyView() {
+        job?.cancel()
+        main.removeCallbacksAndMessages(null)
+        super.onDestroyView()
     }
 }
