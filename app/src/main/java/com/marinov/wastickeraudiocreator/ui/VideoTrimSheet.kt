@@ -1,19 +1,17 @@
 package com.marinov.wastickeraudiocreator.ui
 
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.media.MediaPlayer
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
-import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
-import android.widget.FrameLayout
 import android.widget.TextView
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import com.google.android.material.button.MaterialButton
@@ -25,14 +23,12 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Timeline over the FULL video duration with real playback of the selected
- * window (max 10 s, looping).
- *
- * PRECISION: the preview must start at EXACTLY the same instant the encoder
- * will use. MediaPlayer.seekTo(int) implies SEEK_PREVIOUS_SYNC (previous
- * keyframe!), which made the preview start earlier than the real cut. We use
- * SEEK_CLOSEST on API 26+, and on API 24/25 the surface stays hidden until the
- * clock reaches the window start, so no pre-roll frame is ever shown.
+ * WhatsApp-style trimmer:
+ *  - opens PAUSED on the first frame of the window;
+ *  - touching/moving the timeline always pauses and scrubs to the dragged edge;
+ *  - playback only resumes when the user taps play, runs once through the
+ *    window and stops back on the first frame (no seek loop = no flicker);
+ *  - aspect ratio is done with TextureView.setTransform (never re-layouts).
  */
 class VideoTrimSheet : BottomSheetDialogFragment() {
 
@@ -50,45 +46,41 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
     private var player: MediaPlayer? = null
     private var prepared = false
     private var seeking = false
-    private var seekStartedAt = 0L
-    private var playing = true          // autoplay inside the window
+    private var pendingSeekMs: Long? = null
+    private var playing = false
     private var videoW = 0
     private var videoH = 0
 
     private var windowStartMs = 0L
     private var windowEndMs = 0L
+    private var scrubTargetMs = 0L
 
     private val handler = Handler(Looper.getMainLooper())
     private var btnPlay: MaterialButton? = null
     private var adjusting = false
     private var lastA = 0f
 
-    /** Debounced seek while the user drags the timeline. */
-    private val seekRunnable = Runnable {
-        val mp = player ?: return@Runnable
-        if (!prepared || seeking) return@Runnable
-        val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(windowStartMs)
-        if (pos < windowStartMs || pos >= windowEndMs) seekToStart()
+    private val scrubSeek = Runnable { requestSeek(scrubTargetMs) }
+
+    private val seekWatchdog = Runnable {
+        seeking = false
+        if (pendingSeekMs != null) flushSeek()
+        else if (playing) startClock()
     }
 
-    /** Keeps playback looping inside [windowStartMs, windowEndMs]. */
-    private val tick = object : Runnable {
+    /** Only alive while actually playing; stops the preview at the window end. */
+    private val endTick = object : Runnable {
         override fun run() {
-            val mp = player
-            if (mp != null && prepared) {
-                // Watchdog: never stay stuck if a seek callback is lost.
-                if (seeking && SystemClock.elapsedRealtime() - seekStartedAt > 1500) {
-                    seeking = false
+            val mp = player ?: return
+            if (!playing || !prepared) return
+            if (!seeking) {
+                val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(windowEndMs)
+                if (pos >= windowEndMs) {
+                    stopAtStart()
+                    return
                 }
-                val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(0L)
-                if (playing && !seeking && pos >= windowEndMs) {
-                    seekToStart()
-                }
-                // Hide pre-roll frames (API < 26 seeks to the previous keyframe).
-                val want = if (pos >= windowStartMs - 40) View.VISIBLE else View.INVISIBLE
-                texture?.let { if (it.visibility != want) it.visibility = want }
             }
-            handler.postDelayed(this, 30)
+            handler.postDelayed(this, 40)
         }
     }
 
@@ -136,15 +128,17 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
         lastA = a
         windowStartMs = Math.round(a * 1000f).toLong()
         windowEndMs = Math.round(b * 1000f).toLong()
+        scrubTargetMs = windowStartMs
         updateWindowLabel(slider, tvWindow)
 
         slider.addOnChangeListener { s, _, fromUser ->
             if (adjusting) return@addOnChangeListener
             var va = s.values[0]
             var vb = s.values[1]
+            val startMoved = va != lastA
             if (fromUser && vb - va > MAX_WINDOW_SECONDS + 0.001f) {
                 adjusting = true
-                if (va != lastA) {
+                if (startMoved) {
                     vb = (va + MAX_WINDOW_SECONDS).coerceAtMost(s.valueTo)
                     va = (vb - MAX_WINDOW_SECONDS).coerceAtLeast(s.valueFrom)
                 } else {
@@ -157,8 +151,15 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
             windowStartMs = Math.round(va * 1000f).toLong()
             windowEndMs = Math.round(vb * 1000f).toLong()
             updateWindowLabel(s, tvWindow)
-            handler.removeCallbacks(seekRunnable)
-            handler.postDelayed(seekRunnable, 120)
+
+            if (fromUser) {
+                // Scrubbing always pauses; only the play button resumes.
+                pauseNow()
+                scrubTargetMs = if (startMoved) windowStartMs
+                else (windowEndMs - 40L).coerceAtLeast(windowStartMs)
+                handler.removeCallbacks(scrubSeek)
+                handler.postDelayed(scrubSeek, 90)
+            }
         }
 
         texture = view.findViewById<TextureView>(R.id.texture_preview).also { tv ->
@@ -168,7 +169,9 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
                     initPlayer()
                 }
 
-                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                    applyTransform()
+                }
 
                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                     releasePlayer()
@@ -183,22 +186,24 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
 
         btnPlay?.setOnClickListener {
             if (playing) {
-                playing = false
-                runCatching { player?.pause() }
-            } else {
-                playing = true
-                val mp = player
-                if (mp != null && prepared) {
-                    val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(0L)
-                    if (pos < windowStartMs || pos >= windowEndMs) seekToStart()
-                    else runCatching { mp.start() }
-                }
+                pauseNow()
+                return@setOnClickListener
             }
+            playing = true
             updatePlayButton()
+            val mp = player
+            if (mp == null || !prepared) return@setOnClickListener   // starts on prepare
+            val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(0L)
+            if (pos < windowStartMs || pos >= windowEndMs - 20L) {
+                requestSeek(windowStartMs)                          // starts on seek complete
+            } else {
+                startClock()
+            }
         }
         updatePlayButton()
 
         view.findViewById<MaterialButton>(R.id.btn_apply_video).setOnClickListener {
+            pauseNow()
             val values = slider.values
             if (values.size >= 2) {
                 val startMs = Math.round(values[0] * 1000f).toLong()
@@ -207,12 +212,10 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
             }
             dismissAllowingStateLoss()
         }
-
-        handler.postDelayed(tick, 30)
     }
 
     // ------------------------------------------------------------------
-    // Playback
+    // Player
     // ------------------------------------------------------------------
 
     private fun initPlayer() {
@@ -227,14 +230,16 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
                     prepared = true
                     videoW = mp.videoWidth
                     videoH = mp.videoHeight
-                    applyAspect()
+                    applyTransform()
                     runCatching { mp.isLooping = false }
-                    seekToStart()
+                    requestSeek(windowStartMs)      // poster frame, stays paused
                     updatePlayButton()
                 }
                 setOnSeekCompleteListener {
                     seeking = false
-                    if (playing) runCatching { player?.start() }
+                    handler.removeCallbacks(seekWatchdog)
+                    if (pendingSeekMs != null) flushSeek()
+                    else if (playing) startClock()
                 }
                 setOnErrorListener { _, _, _ -> true }
                 prepareAsync()
@@ -244,40 +249,61 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
         }
     }
 
-    /** Frame-accurate seek (SEEK_CLOSEST), with a safe fallback on API 24/25. */
-    private fun seekPrecise(mp: MediaPlayer, ms: Long) {
-        if (Build.VERSION.SDK_INT >= 26) {
-            mp.seekTo(ms, MediaPlayer.SEEK_CLOSEST)
-        } else {
-            mp.seekTo(ms.toInt())
-        }
+    /** Coalesced seeks: at most one in flight + one pending. */
+    private fun requestSeek(ms: Long) {
+        pendingSeekMs = ms.coerceAtLeast(0L)
+        if (!seeking) flushSeek()
     }
 
-    private fun seekToStart() {
+    private fun flushSeek() {
         val mp = player ?: return
         if (!prepared) return
+        val target = pendingSeekMs ?: return
+        pendingSeekMs = null
         seeking = true
-        seekStartedAt = SystemClock.elapsedRealtime()
-        runCatching { seekPrecise(mp, windowStartMs) }
+        handler.removeCallbacks(seekWatchdog)
+        handler.postDelayed(seekWatchdog, 2000)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 26) mp.seekTo(target, MediaPlayer.SEEK_CLOSEST)
+            else mp.seekTo(target.toInt())
+        }
     }
 
-    /** Fit the TextureView inside its container preserving the aspect ratio. */
-    private fun applyAspect() {
+    private fun startClock() {
+        runCatching { player?.start() }
+        handler.removeCallbacks(endTick)
+        handler.postDelayed(endTick, 40)
+    }
+
+    private fun pauseNow() {
+        handler.removeCallbacks(endTick)
+        if (playing) {
+            playing = false
+            runCatching { player?.pause() }
+            updatePlayButton()
+        }
+    }
+
+    /** End of window: stop and park on the first frame (never auto-loops). */
+    private fun stopAtStart() {
+        pauseNow()
+        requestSeek(windowStartMs)
+    }
+
+    /** Letterbox via transform — no layoutParams churn, no surface resize. */
+    private fun applyTransform() {
         val tv = texture ?: return
-        val parent = tv.parent as? FrameLayout ?: return
         if (videoW <= 0 || videoH <= 0) return
-        val pw = parent.width
-        val ph = parent.height
-        if (pw <= 0 || ph <= 0) {
-            tv.post { applyAspect() }
+        val w = tv.width
+        val h = tv.height
+        if (w <= 0 || h <= 0) {
+            tv.post { applyTransform() }
             return
         }
-        val s = min(pw.toFloat() / videoW, ph.toFloat() / videoH)
-        val lp = tv.layoutParams as FrameLayout.LayoutParams
-        lp.width = max(1, (videoW * s).toInt())
-        lp.height = max(1, (videoH * s).toInt())
-        lp.gravity = Gravity.CENTER
-        tv.layoutParams = lp
+        val s = min(w.toFloat() / videoW, h.toFloat() / videoH)
+        val m = Matrix()
+        m.setScale((videoW * s) / w, (videoH * s) / h, w / 2f, h / 2f)
+        tv.setTransform(m)
     }
 
     private fun updatePlayButton() {
@@ -292,6 +318,9 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
     }
 
     private fun releasePlayer() {
+        handler.removeCallbacks(endTick)
+        handler.removeCallbacks(seekWatchdog)
+        handler.removeCallbacks(scrubSeek)
         player?.let {
             runCatching { it.stop() }
             runCatching { it.release() }
@@ -299,22 +328,19 @@ class VideoTrimSheet : BottomSheetDialogFragment() {
         player = null
         prepared = false
         seeking = false
+        pendingSeekMs = null
+        playing = false
     }
 
     override fun onPause() {
         super.onPause()
-        runCatching { player?.pause() }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        if (playing && prepared && !seeking) runCatching { player?.start() }
+        pauseNow()
     }
 
     override fun onDestroyView() {
         super.onDestroyView()
-        handler.removeCallbacksAndMessages(null)
         releasePlayer()
+        handler.removeCallbacksAndMessages(null)
         surface?.release()
         surface = null
         texture = null

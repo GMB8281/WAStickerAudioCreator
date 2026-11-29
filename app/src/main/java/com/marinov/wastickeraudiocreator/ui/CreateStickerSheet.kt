@@ -64,8 +64,13 @@ class CreateStickerSheet : BottomSheetDialogFragment() {
                     val st = Sticker.fromJson(JSONObject(json))
                     (requireActivity() as? StickerReceiver)?.onStickerCreated(st)
                     dismissAllowingStateLoss()
+                    return@registerForActivityResult
                 }
             }
+            // Back / cancelled in the editor: the whole creation flow closes,
+            // never leaving the media-picker or conversion sheet behind.
+            job?.cancel()
+            dismissAllowingStateLoss()
         }
 
     override fun onCreateView(
@@ -82,8 +87,6 @@ class CreateStickerSheet : BottomSheetDialogFragment() {
         progressConvert = view.findViewById(R.id.progress_convert)
 
         view.findViewById<MaterialButton>(R.id.btn_choose_media).setOnClickListener {
-            // Any format: photos, videos, existing WebP stickers. The probe +
-            // native converters normalize everything to WebP/Opus.
             pickMedia.launch(arrayOf("*/*"))
         }
         view.findViewById<MaterialButton>(R.id.btn_audio_yes).setOnClickListener {
@@ -175,7 +178,6 @@ class CreateStickerSheet : BottomSheetDialogFragment() {
                         pendingWindowStart = conv.startMs
                         pendingWindowEnd = conv.endMs
                         if (probe.hasAudio && conv.opus != null) {
-                            // Video with sound: audio is already attached, no question.
                             openEditor(conv.opus)
                         } else {
                             showStep(stepAskAudio)
