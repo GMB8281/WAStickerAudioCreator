@@ -231,6 +231,14 @@ class StickerEditorActivity : AppCompatActivity(),
         updateAudioIcon()
         btnPrimary.setText(R.string.create_sticker)
         btnPrimary.setOnClickListener { createSticker() }
+
+        // Standalone audio (image + audio, or silent video + audio) arrives as
+        // the WHOLE converted file: open the timeline immediately so the user
+        // can place the 10 s window anywhere in it. Video-sourced audio is
+        // already cut by the unified video window, so it is skipped.
+        if (opusFile != null && !audioFromVideo) {
+            openAudioTrim()
+        }
     }
 
     /** Back always reports CANCELED so the creation sheet closes itself. */
@@ -261,7 +269,7 @@ class StickerEditorActivity : AppCompatActivity(),
     }
 
     // ------------------------------------------------------------------
-    // Audio timeline
+    // Audio timeline (always absolute into the ORIGINAL opus)
     // ------------------------------------------------------------------
 
     private fun openAudioTrim() {
@@ -280,7 +288,7 @@ class StickerEditorActivity : AppCompatActivity(),
     }
 
     // ------------------------------------------------------------------
-    // Video timeline (unified cut, re-encoded from the original)
+    // Video timeline (unified video + audio cut, re-encoded from the original)
     // ------------------------------------------------------------------
 
     private fun openVideoTrim() {
@@ -401,6 +409,7 @@ class StickerEditorActivity : AppCompatActivity(),
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        super.onBackPressed()
         if (textEntryVisible) commitTextEntry() else cancelAndFinish()
     }
 

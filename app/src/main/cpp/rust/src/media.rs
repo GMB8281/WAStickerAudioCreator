@@ -397,9 +397,6 @@ fn encode_opus_inner(r: OpusReq) -> Result<Value, String> {
     if pcm.len() < 2 || pcm.len() % 2 != 0 {
         return Err("bad PCM (expected s16le mono)".into());
     }
-    if pcm.len() > 64 * 1024 * 1024 {
-        return Err("PCM buffer too large".into());
-    }
     let mut samples: Vec<i16> = pcm
         .chunks_exact(2)
         .map(|c| i16::from_le_bytes([c[0], c[1]]))
@@ -410,23 +407,29 @@ fn encode_opus_inner(r: OpusReq) -> Result<Value, String> {
     if r.sample_rate != 48000 {
         samples = resample_linear(&samples, r.sample_rate);
     }
-    let max_samples = r.max_duration_ms.max(1) as usize * 48;
-    if samples.len() > max_samples {
-        samples.truncate(max_samples);
+
+    // max_duration_ms <= 0 means "no duration limit".
+    if r.max_duration_ms > 0 {
+        let max_samples = r.max_duration_ms as u64 * 48;
+        if (samples.len() as u64) > max_samples {
+            samples.truncate(max_samples as usize);
+        }
     }
     let total = samples.len();
 
+    // max_bytes <= 0 means "no size limit".
+    let cap_bytes = r.max_bytes > 0;
     let mut best: Option<Vec<u8>> = None;
     for br in [r.bitrate.clamp(16000, 128000), 48000, 32000, 24000] {
         let bytes = opus_encode_ogg(&samples, r.sample_rate, br)?;
-        let fits = bytes.len() <= r.max_bytes;
+        let fits = !cap_bytes || bytes.len() <= r.max_bytes;
         best = Some(bytes);
         if fits {
             break;
         }
     }
     let bytes = best.ok_or("opus encode failed")?;
-    if bytes.len() > r.max_bytes {
+    if cap_bytes && bytes.len() > r.max_bytes {
         return Err("audio too large for a sticker".into());
     }
     fs::write(&r.out_opus, &bytes).map_err(|e| format!("write opus: {e}"))?;
