@@ -18,6 +18,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
@@ -32,12 +33,19 @@ import kotlin.math.roundToInt
  * Decoding uses the Android platform (MediaMetadataRetriever / MediaCodec /
  * ImageDecoder) so every format the device supports is covered. ALL encoding
  * (WebP still/animated, Ogg Opus) happens in native Rust (MediaEncoder).
+ *
+ * Audio policy: standalone audio is converted WHOLE, with NO duration or size
+ * limit, so the user can place the 10 s window anywhere. The final <= 10 s
+ * cut is applied at export time by OpusTrimmer (native, sample-accurate).
  */
 object MediaConverter {
 
     const val FPS = 10
     const val MAX_WINDOW_MS = 10_000L
     private const val FRAME_MS = 1000L / FPS
+
+    // Safety net against a hung decoder; it is NOT a content limit.
+    private const val BASE_DECODE_DEADLINE_MS = 600_000L
 
     enum class Kind { WEBP, OPUS, VIDEO, AUDIO, IMAGE, UNKNOWN }
 
@@ -111,8 +119,6 @@ object MediaConverter {
             onProgress(20)
             var res = JSONObject(MediaEncoder.nativeEncodeImage(req.toString()))
             if (!res.optBoolean("ok")) {
-                // Platform fallback for formats the Rust decoder doesn't know
-                // (HEIC/HEIF and other exotic ones).
                 val bmp = decodePlatform(src)
                     ?: throw IllegalStateException(
                         res.optString("error").ifEmpty { "cannot decode image" }
@@ -205,7 +211,6 @@ object MediaConverter {
                         if (frame !== raw) raw.recycle()
                         frame.recycle()
                     } else {
-                        // Past the last frame: hold the previous one.
                         val p = prev ?: throw IllegalStateException("cannot decode video frame")
                         fos.write(p)
                     }
@@ -248,7 +253,14 @@ object MediaConverter {
                 onProgress(80 + p * 12 / 100)
             }
             if (pcm != null) {
-                opus = runCatching { encodeOpus(ctx, pcm.data, pcm.sampleRate) }.getOrNull()
+                val pcmFile = File(ctx.cacheDir, "pcm_${UUID.randomUUID()}.pcm")
+                pcmFile.writeBytes(pcm.data)
+                opus = runCatching {
+                    encodeOpus(
+                        ctx, pcmFile, pcm.sampleRate,
+                        MAX_WINDOW_MS, MediaUtils.MAX_AUDIO_BYTES.toLong()
+                    )
+                }.getOrNull()
             }
         }
         onProgress(100)
@@ -283,42 +295,76 @@ object MediaConverter {
     }
 
     // ------------------------------------------------------------------
-    // Any audio -> Ogg Opus (Rust)
+    // Any audio -> Ogg Opus (Rust).
+    // The WHOLE file is converted with NO duration/size limit, so the user
+    // can place the 10 s window anywhere. The final cut happens at export.
     // ------------------------------------------------------------------
 
     suspend fun convertAudio(ctx: Context, src: File, onProgress: (Int) -> Unit): File =
         withContext(Dispatchers.IO) {
-            // Fast path: already Ogg Opus within the size limit.
+            // Fast path: already Ogg Opus -> keep it whole. The trim sheet and
+            // the export (OpusTrimmer) decide the final <= 10 s window.
             val head = ByteArray(8192)
             val n = runCatching { src.inputStream().use { it.read(head) } }.getOrDefault(-1)
             if (n >= 4 && String(head, 0, 4, Charsets.US_ASCII) == "OggS" &&
-                String(head, 0, max(0, n), Charsets.ISO_8859_1).contains("OpusHead") &&
-                src.length() <= MediaUtils.MAX_AUDIO_BYTES
+                String(head, 0, max(0, n), Charsets.ISO_8859_1).contains("OpusHead")
             ) {
                 onProgress(100)
                 return@withContext src
             }
-            onProgress(10)
-            val pcm = extractAudioPcm(src, 0, MAX_WINDOW_MS) { p ->
-                onProgress(10 + p * 70 / 100)
-            } ?: throw IllegalStateException("cannot decode audio")
-            onProgress(85)
-            val out = encodeOpus(ctx, pcm.data, pcm.sampleRate)
+
+            onProgress(5)
+            val hintMs = durationHint(src)
+            // No length limit: decode until the end of the stream. The deadline
+            // below is only a guard against a hung decoder.
+            val deadlineMs = BASE_DECODE_DEADLINE_MS + hintMs.coerceAtLeast(0L)
+            val progressTotal = hintMs.takeIf { it > 0 } ?: 3_600_000L
+
+            val pcmFile = File(ctx.cacheDir, "pcm_${UUID.randomUUID()}.pcm")
+            val rate = extractAudioPcmToFile(
+                file = src,
+                out = pcmFile,
+                deadlineMs = deadlineMs,
+                progressTotalMs = progressTotal,
+                onProgress = { p -> onProgress(5 + p * 70 / 100) }
+            )
+            if (rate == null || pcmFile.length() == 0L) {
+                pcmFile.delete()
+                throw IllegalStateException("cannot decode audio")
+            }
+            onProgress(80)
+            // 0 = unlimited duration and unlimited size for the intermediate file.
+            val out = encodeOpus(ctx, pcmFile, rate, 0L, 0L)
             onProgress(100)
             out
         }
 
-    private fun encodeOpus(ctx: Context, pcm: ByteArray, sampleRate: Int): File {
-        val pcmFile = File(ctx.cacheDir, "pcm_${UUID.randomUUID()}.pcm")
-        pcmFile.writeBytes(pcm)
+    private fun durationHint(file: File): Long = runCatching {
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(file.absolutePath)
+            r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        } finally {
+            runCatching { r.release() }
+        }
+    }.getOrDefault(0L)
+
+    /** PCM -> Ogg Opus via Rust. [pcmFile] is always deleted. */
+    private fun encodeOpus(
+        ctx: Context,
+        pcmFile: File,
+        sampleRate: Int,
+        maxDurationMs: Long,   // <= 0 -> unlimited
+        maxBytes: Long          // <= 0 -> unlimited
+    ): File {
         try {
             val out = File(ctx.cacheDir, "aud_${UUID.randomUUID()}.opus")
             val req = JSONObject()
                 .put("pcm_path", pcmFile.absolutePath)
                 .put("sample_rate", sampleRate)
                 .put("out_opus", out.absolutePath)
-                .put("max_duration_ms", MAX_WINDOW_MS.toInt())
-                .put("max_bytes", MediaUtils.MAX_AUDIO_BYTES)
+                .put("max_duration_ms", maxDurationMs.toInt())
+                .put("max_bytes", maxBytes)
                 .put("bitrate", 64000)
             val res = JSONObject(MediaEncoder.nativeEncodeOpus(req.toString()))
             if (!res.optBoolean("ok")) {
@@ -331,18 +377,71 @@ object MediaConverter {
     }
 
     // ------------------------------------------------------------------
-    // MediaCodec PCM extraction (mono s16le, exact [startMs, endMs] window)
+    // MediaCodec PCM extraction (mono s16le)
     // ------------------------------------------------------------------
 
     private class Pcm(val data: ByteArray, val sampleRate: Int)
 
+    /** Short windows (video audio): keeps the PCM in RAM. */
     private fun extractAudioPcm(
         file: File,
         startMs: Long,
         endMs: Long,
         onProgress: (Int) -> Unit
     ): Pcm? {
-        if (endMs <= startMs) return null
+        val bos = ByteArrayOutputStream()
+        val rate = extractAudioPcmCore(
+            file = file,
+            startMs = startMs,
+            endMs = endMs,
+            maxOutBytes = 20L * 48000 * 2,
+            deadlineMs = 90_000,
+            progressTotalMs = endMs - startMs,
+            sink = bos,
+            onProgress = onProgress
+        ) ?: return null
+        if (bos.size() == 0) return null
+        return Pcm(bos.toByteArray(), rate)
+    }
+
+    /** Whole audio file: streams the PCM straight to a file, no size limit. */
+    private fun extractAudioPcmToFile(
+        file: File,
+        out: File,
+        deadlineMs: Long,
+        progressTotalMs: Long,
+        onProgress: (Int) -> Unit
+    ): Int? {
+        var rate: Int? = null
+        FileOutputStream(out).buffered(1 shl 20).use { fos ->
+            rate = extractAudioPcmCore(
+                file = file,
+                startMs = 0L,
+                endMs = 0L,            // 0 -> decode until end of stream
+                maxOutBytes = 0L,       // 0 -> unlimited output size
+                deadlineMs = deadlineMs,
+                progressTotalMs = progressTotalMs,
+                sink = fos,
+                onProgress = onProgress
+            )
+        }
+        return rate
+    }
+
+    private fun extractAudioPcmCore(
+        file: File,
+        startMs: Long,
+        endMs: Long,           // <= 0 -> decode until end of stream
+        maxOutBytes: Long,     // <= 0 -> unlimited output size
+        deadlineMs: Long,
+        progressTotalMs: Long,
+        sink: OutputStream,
+        onProgress: (Int) -> Unit
+    ): Int? {
+        if (endMs > 0 && endMs <= startMs) return null
+        val decodeToEnd = endMs <= 0L
+        val unlimitedOut = maxOutBytes <= 0L
+
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
@@ -374,18 +473,17 @@ object MediaConverter {
             var floating = format.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
                     format.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
 
-            val startUs = startMs * 1000
-            val endUs = endMs * 1000
-            val out = ByteArrayOutputStream()
+            val startUs = startMs * 1000L
+            val endUs = if (decodeToEnd) 0L else endMs * 1000L
             val info = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
-            val deadline = SystemClock.elapsedRealtime() + 60_000
-            val maxBytes = 20 * 48000 * 2 // hard guard (~20 s of mono s16)
+            var written = 0L
+            val deadline = SystemClock.elapsedRealtime() + deadlineMs
 
             while (!outputDone &&
                 SystemClock.elapsedRealtime() < deadline &&
-                out.size() < maxBytes
+                (unlimitedOut || written < maxOutBytes)
             ) {
                 if (!inputDone) {
                     val ii = codec.dequeueInputBuffer(10_000)
@@ -397,7 +495,7 @@ object MediaConverter {
                             inputDone = true
                         } else {
                             val pts = extractor.sampleTime
-                            if (pts > endUs + 1_000_000) {
+                            if (!decodeToEnd && pts > endUs + 1_000_000L) {
                                 codec.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 inputDone = true
                             } else {
@@ -426,8 +524,12 @@ object MediaConverter {
                                 val bufStartUs = info.presentationTimeUs
                                 val from = (((startUs - bufStartUs) * sampleRate) / 1_000_000L)
                                     .coerceAtLeast(0)
-                                val to = (((endUs - bufStartUs) * sampleRate + 999_999L) / 1_000_000L)
-                                    .coerceAtMost(totalSamples.toLong())
+                                val to = if (decodeToEnd) {
+                                    totalSamples.toLong()
+                                } else {
+                                    (((endUs - bufStartUs) * sampleRate + 999_999L) / 1_000_000L)
+                                        .coerceAtMost(totalSamples.toLong())
+                                }
                                 if (to > from) {
                                     val buf = codec.getOutputBuffer(oi)!!
                                     buf.order(ByteOrder.LITTLE_ENDIAN)
@@ -456,10 +558,11 @@ object MediaConverter {
                                             mono[mo++] = ((q shr 8) and 0xFF).toByte()
                                         }
                                     }
-                                    out.write(mono)
+                                    sink.write(mono)
+                                    written += mono.size
                                 }
-                                val posMs = (bufStartUs + totalSamples * 1_000_000L / sampleRate) / 1000
-                                val span = (endMs - startMs).coerceAtLeast(1)
+                                val posMs = (bufStartUs + totalSamples * 1_000_000L / sampleRate) / 1000L
+                                val span = progressTotalMs.coerceAtLeast(1L)
                                 onProgress((((posMs - startMs) * 100) / span).toInt().coerceIn(0, 100))
                             }
                         }
@@ -470,8 +573,8 @@ object MediaConverter {
                     }
                 }
             }
-            if (out.size() == 0) return null
-            return Pcm(out.toByteArray(), sampleRate)
+            if (written == 0L) return null
+            return sampleRate
         } catch (_: Exception) {
             return null
         } finally {
