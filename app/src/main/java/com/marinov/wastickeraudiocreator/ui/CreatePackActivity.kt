@@ -20,6 +20,7 @@ class CreatePackActivity : AppCompatActivity(), CreateStickerSheet.StickerReceiv
     private lateinit var etName: TextInputEditText
     private lateinit var tilPublisher: TextInputLayout
     private lateinit var etPublisher: TextInputEditText
+
     private val pending = mutableListOf<Sticker>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -47,8 +48,9 @@ class CreatePackActivity : AppCompatActivity(), CreateStickerSheet.StickerReceiv
             },
             onAddClick = { CreateStickerSheet().show(supportFragmentManager, "create_sticker") }
         )
+
         val rv = findViewById<RecyclerView>(R.id.rv_stickers)
-        rv.layoutManager = GridLayoutManager(this, 3)
+        setupStickerGrid(rv)
         rv.adapter = adapter
         adapter.submit(pending)
 
@@ -57,14 +59,37 @@ class CreatePackActivity : AppCompatActivity(), CreateStickerSheet.StickerReceiv
         btnPrimary.setOnClickListener { savePack() }
     }
 
+    private fun setupStickerGrid(rv: RecyclerView) {
+        val glm = GridLayoutManager(this, 3)
+        rv.layoutManager = glm
+        rv.post {
+            if (rv.width <= 0) return@post
+            val cellPx = (112 * resources.displayMetrics.density).toInt()
+            val span = maxOf(3, rv.width / cellPx)
+            if (glm.spanCount != span) glm.spanCount = span
+        }
+    }
+
     private fun savePack() {
         val name = etName.text?.toString()?.trim().orEmpty()
         val publisher = etPublisher.text?.toString()?.trim().orEmpty()
-        if (name.isEmpty()) { tilName.error = getString(R.string.name_required); return }
+
+        if (name.isEmpty()) {
+            tilName.error = getString(R.string.name_required)
+            return
+        }
         tilName.error = null
-        if (publisher.isEmpty()) { tilPublisher.error = getString(R.string.publisher_required); return }
+
+        if (publisher.isEmpty()) {
+            tilPublisher.error = getString(R.string.publisher_required)
+            return
+        }
         tilPublisher.error = null
-        if (pending.isEmpty()) { toast(R.string.stickers_required); return }
+
+        if (pending.isEmpty()) {
+            toast(R.string.stickers_required)
+            return
+        }
 
         val pack = StickerPack(name = name, publisher = publisher, stickers = pending.toMutableList())
         PackRepository.upsert(pack)

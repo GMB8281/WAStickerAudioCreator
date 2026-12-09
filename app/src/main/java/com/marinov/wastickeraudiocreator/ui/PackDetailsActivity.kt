@@ -42,9 +42,12 @@ class PackDetailsActivity : AppCompatActivity(),
 
         val id = intent.getStringExtra(EXTRA_ID)
         val p = id?.let { PackRepository.byId(it) }
-        if (p == null) { finish(); return }
-        pack = p
+        if (p == null) {
+            finish()
+            return
+        }
 
+        pack = p
         setContentView(R.layout.activity_pack_details)
 
         val toolbar = findViewById<MaterialToolbar>(R.id.toolbar)
@@ -65,8 +68,9 @@ class PackDetailsActivity : AppCompatActivity(),
             },
             onAddClick = { CreateStickerSheet().show(supportFragmentManager, "create_sticker") }
         )
+
         val rv = findViewById<RecyclerView>(R.id.rv_stickers)
-        rv.layoutManager = GridLayoutManager(this, 3)
+        setupStickerGrid(rv)
         rv.adapter = adapter
 
         findViewById<MaterialButton>(R.id.btn_edit_name).setOnClickListener {
@@ -76,6 +80,7 @@ class PackDetailsActivity : AppCompatActivity(),
                 refresh()
             }
         }
+
         findViewById<MaterialButton>(R.id.btn_edit_publisher).setOnClickListener {
             inputDialog(getString(R.string.edit_publisher), getString(R.string.publisher), pack.publisher) {
                 pack.publisher = it
@@ -85,6 +90,7 @@ class PackDetailsActivity : AppCompatActivity(),
         }
 
         btnPrimary.setOnClickListener { addToWhatsApp() }
+
         btnRemove.setOnClickListener {
             ConfirmSheet.newInstance(
                 action = ACTION_DELETE_PACK,
@@ -100,19 +106,26 @@ class PackDetailsActivity : AppCompatActivity(),
         if (::pack.isInitialized) refresh()
     }
 
+    private fun setupStickerGrid(rv: RecyclerView) {
+        val glm = GridLayoutManager(this, 3)
+        rv.layoutManager = glm
+        rv.post {
+            if (rv.width <= 0) return@post
+            val cellPx = (112 * resources.displayMetrics.density).toInt()
+            val span = maxOf(3, rv.width / cellPx)
+            if (glm.spanCount != span) glm.spanCount = span
+        }
+    }
+
     private fun refresh() {
         tvName.text = pack.name
         tvPublisher.text = pack.publisher
         adapter.submit(pack.stickers)
         btnPrimary.setText(if (pack.addedToWhatsApp) R.string.update_pack else R.string.add_pack)
-        // Deleting is always available, even for packs never sent to WhatsApp.
+
         btnRemove.visibility = View.VISIBLE
         btnRemove.setText(R.string.delete_pack)
     }
-
-    // ------------------------------------------------------------------
-    // Sheets
-    // ------------------------------------------------------------------
 
     override fun onStickerAction(stickerId: String, action: String) {
         val st = pack.stickers.find { it.id == stickerId } ?: return
@@ -147,12 +160,12 @@ class PackDetailsActivity : AppCompatActivity(),
         }
     }
 
-    // ------------------------------------------------------------------
-    // WhatsApp add / update
-    // ------------------------------------------------------------------
-
     private fun addToWhatsApp() {
-        if (pack.stickers.isEmpty()) { toast(R.string.stickers_required); return }
+        if (pack.stickers.isEmpty()) {
+            toast(R.string.stickers_required)
+            return
+        }
+
         val wasAdded = pack.addedToWhatsApp
         runWhatsAppTask(
             getString(R.string.adding_pack),
@@ -166,18 +179,12 @@ class PackDetailsActivity : AppCompatActivity(),
         }
     }
 
-    /**
-     * Removes from WhatsApp (when it was added) AND from the app data.
-     * The local removal is unconditional and runs AFTER the native call has
-     * fully returned, so WhatsApp being force-stopped/relaunched by the Rust
-     * side can never interrupt it — and it also runs when the WhatsApp
-     * removal fails.
-     */
     private fun deletePack() {
         if (deleting) return
         deleting = true
         btnPrimary.isEnabled = false
         btnRemove.isEnabled = false
+
         progressSheet = ProgressSheet.newInstance(getString(R.string.deleting_pack))
         progressSheet?.show(supportFragmentManager, ProgressSheet.TAG)
 
@@ -187,6 +194,7 @@ class PackDetailsActivity : AppCompatActivity(),
 
         lifecycleScope.launch {
             var waError: String? = null
+
             if (wasAdded) {
                 waError = try {
                     val r = WhatsAppManager.removePack(appCtx, packId)
@@ -195,7 +203,7 @@ class PackDetailsActivity : AppCompatActivity(),
                     e.message ?: "error"
                 }
             }
-            // Always delete locally, no matter what happened above.
+
             withContext(Dispatchers.IO) { PackRepository.removePack(packId) }
 
             progressSheet?.dismissAllowingStateLoss()
