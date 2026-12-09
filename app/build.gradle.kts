@@ -12,8 +12,8 @@ android {
         applicationId = "com.marinov.wastickeraudiocreator"
         minSdk = 24
         targetSdk = 37
-        versionCode = 20261205
-        versionName = "1.20261205"
+        versionCode = 20261209
+        versionName = "1.20261209"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
