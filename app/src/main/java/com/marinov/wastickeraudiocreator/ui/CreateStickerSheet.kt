@@ -3,27 +3,23 @@ package com.marinov.wastickeraudiocreator.ui
 import android.app.Activity
 import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.fragment.app.viewModels
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.marinov.wastickeraudiocreator.R
 import com.marinov.wastickeraudiocreator.stickers.MediaCache
-import com.marinov.wastickeraudiocreator.stickers.MediaConverter
-import com.marinov.wastickeraudiocreator.stickers.MediaUtils
 import com.marinov.wastickeraudiocreator.stickers.Sticker
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.json.JSONObject
-import java.io.File
-import kotlin.math.min
 
 class CreateStickerSheet : BottomSheetDialogFragment() {
 
@@ -31,12 +27,7 @@ class CreateStickerSheet : BottomSheetDialogFragment() {
         fun onStickerCreated(sticker: Sticker)
     }
 
-    private var pendingWebp: File? = null
-    private var pendingVideo: File? = null
-    private var pendingVideoDuration = 0L
-    private var pendingVideoHasAudio = false
-    private var pendingWindowStart = 0L
-    private var pendingWindowEnd = 0L
+    private val workflow: CreateStickerViewModel by viewModels()
 
     private lateinit var stepChooseMedia: View
     private lateinit var stepAskAudio: View
@@ -44,17 +35,14 @@ class CreateStickerSheet : BottomSheetDialogFragment() {
     private lateinit var tvConvertLabel: TextView
     private lateinit var progressConvert: LinearProgressIndicator
 
-    private val main = Handler(Looper.getMainLooper())
-    private var job: Job? = null
-
     private val pickMedia =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            uri?.let { handleMedia(it) }
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+            uri?.let { workflow.importMedia(requireContext().applicationContext, it) }
         }
 
     private val pickAudio =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            uri?.let { handleAudioPick(it) }
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+            uri?.let { workflow.importAudio(requireContext().applicationContext, it) }
         }
 
     private val editorLauncher =
@@ -63,12 +51,16 @@ class CreateStickerSheet : BottomSheetDialogFragment() {
             if (result.resultCode == Activity.RESULT_OK) {
                 val json = result.data?.getStringExtra(StickerEditorActivity.EXTRA_STICKER)
                 if (json != null) {
-                    val st = Sticker.fromJson(JSONObject(json))
-                    (requireActivity() as? StickerReceiver)?.onStickerCreated(st)
+                    runCatching { Sticker.fromJson(JSONObject(json)) }
+                        .onSuccess { sticker ->
+                            (requireActivity() as? StickerReceiver)?.onStickerCreated(sticker)
+                        }
+                        .onFailure { requireContext().toast(it.message ?: getString(R.string.conversion_failed)) }
                 }
             }
-            // Created or cancelled: the flow is over, drop every render leftover.
-            job?.cancel()
+
+            // The editor flow has ended. Remove temporary import/export files.
+            workflow.clearFlow()
             MediaCache.purgeLater(appCtx)
             dismissAllowingStateLoss()
         }
@@ -92,153 +84,70 @@ class CreateStickerSheet : BottomSheetDialogFragment() {
         view.findViewById<MaterialButton>(R.id.btn_audio_yes).setOnClickListener {
             pickAudio.launch(arrayOf("audio/*", "application/ogg", "application/octet-stream"))
         }
-        view.findViewById<MaterialButton>(R.id.btn_audio_no).setOnClickListener { openEditor(null) }
+        view.findViewById<MaterialButton>(R.id.btn_audio_no).setOnClickListener {
+            workflow.continueWithoutAudio()
+        }
+
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                workflow.state.collect(::renderState)
+            }
+        }
+    }
+
+    private fun renderState(state: CreateStickerViewModel.UiState) {
+        if (!isAdded || view == null) return
+
+        val activeStep = when (state.step) {
+            CreateStickerViewModel.Step.CHOOSE_MEDIA -> stepChooseMedia
+            CreateStickerViewModel.Step.CONVERTING -> stepConverting
+            CreateStickerViewModel.Step.ASK_AUDIO -> stepAskAudio
+        }
+        showStep(activeStep)
+
+        if (state.step == CreateStickerViewModel.Step.CONVERTING) {
+            tvConvertLabel.setText(state.labelRes)
+            progressConvert.isIndeterminate = state.indeterminate
+            if (!state.indeterminate) {
+                progressConvert.setProgressCompat(state.progress.coerceIn(0, 100), false)
+            }
+        }
+
+        state.errorMessage?.let { message ->
+            requireContext().toast(message)
+            workflow.consumeError(state.errorToken)
+        }
+
+        state.editorRequest?.let { request ->
+            workflow.consumeEditorRequest(request.token)
+            editorLauncher.launch(
+                StickerEditorActivity.intent(
+                    requireContext(),
+                    request.webpPath,
+                    request.opusPath,
+                    request.videoPath,
+                    request.videoDurationMs,
+                    request.videoHasAudio,
+                    request.windowStartMs,
+                    request.windowEndMs
+                )
+            )
+        }
     }
 
     private fun showStep(step: View) {
-        for (s in listOf(stepChooseMedia, stepAskAudio, stepConverting)) {
-            s.visibility = if (s === step) View.VISIBLE else View.GONE
+        for (candidate in listOf(stepChooseMedia, stepAskAudio, stepConverting)) {
+            candidate.visibility = if (candidate === step) View.VISIBLE else View.GONE
         }
     }
 
-    private fun progress(p: Int) {
-        main.post {
-            if (!isAdded || view == null) return@post
-            progressConvert.isIndeterminate = false
-            progressConvert.setProgressCompat(p.coerceIn(0, 100), true)
-        }
+    override fun onCancel(dialog: android.content.DialogInterface) {
+        workflow.clearFlow()
+        context?.applicationContext?.let { MediaCache.purgeLater(it) }
+        super.onCancel(dialog)
     }
 
-    private fun label(resId: Int) {
-        main.post {
-            if (!isAdded || view == null) return@post
-            tvConvertLabel.setText(resId)
-        }
-    }
-
-    private fun fail(msg: String) {
-        main.post {
-            if (!isAdded) return@post
-            context?.toast(msg)
-            showStep(stepChooseMedia)
-        }
-    }
-
-    private fun beginConversion(labelRes: Int) {
-        showStep(stepConverting)
-        progressConvert.isIndeterminate = true
-        tvConvertLabel.setText(labelRes)
-    }
-
-    private fun handleMedia(uri: Uri) {
-        val ctx = requireContext().applicationContext
-        beginConversion(R.string.converting)
-        job?.cancel()
-        job = lifecycleScope.launch {
-            try {
-                val probe = MediaConverter.probe(ctx, uri)
-                when (probe.kind) {
-                    MediaConverter.Kind.WEBP -> {
-                        val bytes = probe.file.readBytes()
-                        if (!MediaUtils.parseWebp(bytes).valid) {
-                            probe.file.delete()
-                            fail(getString(R.string.only_webp))
-                            return@launch
-                        }
-                        pendingWebp = probe.file
-                        pendingVideo = null
-                        pendingVideoDuration = 0L
-                        pendingVideoHasAudio = false
-                        showStep(stepAskAudio)
-                    }
-                    MediaConverter.Kind.IMAGE -> {
-                        label(R.string.converting_image)
-                        val webp = MediaConverter.convertImage(ctx, probe.file) { progress(it) }
-                        probe.file.delete()
-                        pendingWebp = webp
-                        pendingVideo = null
-                        pendingVideoDuration = 0L
-                        pendingVideoHasAudio = false
-                        showStep(stepAskAudio)
-                    }
-                    MediaConverter.Kind.VIDEO -> {
-                        label(R.string.converting_video)
-                        val dur = probe.durationMs
-                        val end = if (dur > 0) min(dur, MediaConverter.MAX_WINDOW_MS)
-                        else MediaConverter.MAX_WINDOW_MS
-                        val conv = MediaConverter.convertVideo(
-                            ctx, probe.file, 0, end, probe.hasAudio
-                        ) { progress(it) }
-                        pendingWebp = conv.webp
-                        pendingVideo = probe.file
-                        pendingVideoDuration = dur
-                        pendingVideoHasAudio = probe.hasAudio
-                        pendingWindowStart = conv.startMs
-                        pendingWindowEnd = conv.endMs
-                        if (probe.hasAudio && conv.opus != null) openEditor(conv.opus)
-                        else showStep(stepAskAudio)
-                    }
-                    MediaConverter.Kind.AUDIO, MediaConverter.Kind.OPUS -> {
-                        probe.file.delete()
-                        fail(getString(R.string.audio_needs_media))
-                    }
-                    MediaConverter.Kind.UNKNOWN -> {
-                        probe.file.delete()
-                        fail(getString(R.string.unsupported_format))
-                    }
-                }
-            } catch (e: Exception) {
-                fail(e.message ?: getString(R.string.conversion_failed))
-            }
-        }
-    }
-
-    private fun handleAudioPick(uri: Uri) {
-        val ctx = requireContext().applicationContext
-        if (pendingWebp == null) { showStep(stepChooseMedia); return }
-        beginConversion(R.string.converting_audio)
-        job?.cancel()
-        job = lifecycleScope.launch {
-            try {
-                val probe = MediaConverter.probe(ctx, uri)
-                val opus = when (probe.kind) {
-                    MediaConverter.Kind.OPUS,
-                    MediaConverter.Kind.AUDIO,
-                    MediaConverter.Kind.VIDEO ->
-                        MediaConverter.convertAudio(ctx, probe.file) { progress(it) }
-                    else -> {
-                        probe.file.delete()
-                        fail(getString(R.string.unsupported_format))
-                        return@launch
-                    }
-                }
-                if (opus !== probe.file) probe.file.delete()
-                openEditor(opus)
-            } catch (e: Exception) {
-                fail(e.message ?: getString(R.string.conversion_failed))
-            }
-        }
-    }
-
-    private fun openEditor(opus: File?) {
-        val webp = pendingWebp ?: return
-        editorLauncher.launch(
-            StickerEditorActivity.intent(
-                requireContext(),
-                webp.absolutePath,
-                opus?.absolutePath,
-                pendingVideo?.absolutePath,
-                pendingVideoDuration,
-                pendingVideoHasAudio,
-                pendingWindowStart,
-                pendingWindowEnd
-            )
-        )
-    }
-
-    override fun onDestroyView() {
-        job?.cancel()
-        main.removeCallbacksAndMessages(null)
-        super.onDestroyView()
+    companion object {
+        const val TAG = "create_sticker"
     }
 }
